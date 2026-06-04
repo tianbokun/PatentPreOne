@@ -1,0 +1,128 @@
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Optional
+
+from .base_parser import BaseParser
+
+
+@dataclass
+class PatentDocument:
+    filename: str
+    title: str = ""
+    abstract: str = ""
+    claims: str = ""
+    description: str = ""
+    description_full: str = ""
+    raw_text: str = ""
+
+    def summary(self) -> str:
+        parts = []
+        if self.title:
+            parts.append(f"发明名称: {self.title}")
+        if self.abstract:
+            parts.append(f"摘要: {self.abstract[:200]}")
+        if self.claims:
+            parts.append(f"权利要求书 ({len(self.claims)}字)")
+        if self.description:
+            parts.append(f"说明书 ({len(self.description)}字)")
+        return "\n".join(parts)
+
+
+@dataclass
+class ReferenceDocument:
+    filename: str
+    raw_text: str
+    title: str = ""
+    for_novelty: bool = False
+    for_inventive: bool = False
+
+
+class PatentParser:
+    SECTIONS = {
+        "abstract": ["摘要", "ABSTRACT"],
+        "claims": ["权利要求书", "权利要求", "CLAIMS"],
+        "description": ["说明书", "DESCRIPTION"],
+    }
+
+    @classmethod
+    def parse(cls, filepath: str) -> PatentDocument:
+        if not os.path.exists(filepath):
+            raise FileNotFoundError(f"文件不存在: {filepath}")
+
+        ext = os.path.splitext(filepath)[1].lower()
+        raw_text = BaseParser.extract_text(filepath, ext)
+
+        filename = os.path.basename(filepath)
+
+        doc = PatentDocument(filename=filename, raw_text=raw_text)
+        doc.title = cls._extract_title(raw_text)
+        doc.abstract = cls._extract_section(raw_text, cls.SECTIONS["abstract"])
+        doc.claims = cls._extract_section(raw_text, cls.SECTIONS["claims"])
+        doc.description = cls._extract_section(raw_text, cls.SECTIONS["description"])
+        doc.description_full = raw_text
+
+        return doc
+
+    @classmethod
+    def parse_reference(cls, filepath: str) -> ReferenceDocument:
+        if not os.path.exists(filepath):
+            raise FileNotFoundError(f"文件不存在: {filepath}")
+
+        ext = os.path.splitext(filepath)[1].lower()
+        raw_text = BaseParser.extract_text(filepath, ext)
+        filename = os.path.basename(filepath)
+
+        title = cls._extract_title(raw_text)
+
+        return ReferenceDocument(
+            filename=filename,
+            raw_text=raw_text,
+            title=title,
+        )
+
+    @staticmethod
+    def _extract_title(text: str) -> str:
+        patterns = [
+            r"(?:发明|实用新型)\s*(?:名称)?\s*[：:]\s*(.+?)(?:\n|$)",
+            r"（\d{2}）\s*(.+?)(?:\n|$)",
+        ]
+        for pat in patterns:
+            m = re.search(pat, text[:500])
+            if m:
+                return m.group(1).strip()
+        lines = [l.strip() for l in text.split("\n") if l.strip() and len(l.strip()) > 5]
+        for line in lines[:20]:
+            if len(line) < 60 and not re.search(r"[＝=<>+\-*/]", line):
+                return line
+        return ""
+
+    @staticmethod
+    def _extract_section(text: str, keywords: list[str]) -> str:
+        lines = text.split("\n")
+        start_idx = -1
+        for i, line in enumerate(lines):
+            stripped = re.sub(r"\s+", "", line.strip())
+            for kw in keywords:
+                if kw in stripped:
+                    start_idx = i + 1
+                    break
+            if start_idx >= 0:
+                break
+
+        if start_idx < 0:
+            return ""
+
+        end_keywords = ["权利要求书", "说明书", "摘要", "附图说明", "具体实施方式"]
+        end_idx = len(lines)
+        for i in range(start_idx, len(lines)):
+            stripped = re.sub(r"\s+", "", lines[i].strip())
+            for kw in end_keywords:
+                if kw in stripped and kw not in keywords[0]:
+                    end_idx = i
+                    break
+            if end_idx < len(lines):
+                break
+
+        section = "\n".join(lines[start_idx:end_idx]).strip()
+        return section

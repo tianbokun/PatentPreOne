@@ -1,0 +1,329 @@
+import asyncio
+import os
+import tempfile
+import json
+from typing import Optional
+
+import gradio as gr
+
+from src.llm.client import LLMManager, LLMClient
+from src.llm.config_manager import APIConfigManager, APIConfig
+from src.parser.patent_parser import PatentParser, PatentDocument, ReferenceDocument
+from src.rag.knowledge_base import KnowledgeBase
+from src.pipeline.orchestrator import PatentExamPipeline
+from src.pipeline.state import PipelineState
+from src.reporter.generator import generate_html_report, generate_markdown_report
+
+# Global instances
+api_manager = APIConfigManager()
+knowledge_base = KnowledgeBase()
+
+# Try to load cached KB chunks (fast, no model download)
+try:
+    knowledge_base.build()
+except Exception as e:
+    print(f"KB init warning (lazy): {e}")
+
+
+# ============================================================
+# Tab 1: API 管理
+# ============================================================
+def refresh_api_list() -> list[list]:
+    configs = api_manager.get_all()
+    rows = []
+    for c in configs:
+        status = "✓ 可用" if c.is_active else "✗ 禁用"
+        rows.append([c.name, c.base_url, c.model, status])
+    return rows
+
+
+def add_api_config(name, base_url, api_key, model):
+    if not name or not base_url or not api_key or not model:
+        return "请填写所有字段", refresh_api_list()
+    try:
+        api_manager.add(APIConfig(name=name, base_url=base_url, api_key=api_key, model=model))
+        return f"✅ 已添加: {name}", refresh_api_list()
+    except ValueError as e:
+        return f"❌ {e}", refresh_api_list()
+
+
+def remove_api_config(name):
+    api_manager.remove(name)
+    return refresh_api_list()
+
+
+async def test_api_connection(name):
+    config = api_manager.get_by_name(name)
+    if not config:
+        return "❌ 配置不存在"
+    try:
+        result = await LLMClient.test_config(config)
+        return f"✅ 连接成功: {result}"
+    except Exception as e:
+        return f"❌ 连接失败: {str(e)}"
+
+
+# ============================================================
+# Tab 2: 专利审查
+# ============================================================
+class ExamSession:
+    def __init__(self):
+        self.pipeline: Optional[PatentExamPipeline] = None
+        self.state: Optional[PipelineState] = None
+        self.patent: Optional[PatentDocument] = None
+        self.references: list[ReferenceDocument] = []
+        self.temp_files: list[str] = []
+
+
+session = ExamSession()
+
+
+def parse_patent_file(file_obj) -> str:
+    if file_obj is None:
+        return "请上传专利文件"
+    try:
+        session.patent = PatentParser.parse(file_obj.name)
+        return f"✅ 解析成功\n{session.patent.summary()}"
+    except Exception as e:
+        return f"❌ 解析失败: {str(e)}"
+
+
+def add_reference_file(file_obj, for_novelty, for_inventive) -> str:
+    if file_obj is None:
+        return "请选择对比文件"
+    try:
+        doc = PatentParser.parse_reference(file_obj.name)
+        doc.for_novelty = for_novelty
+        doc.for_inventive = for_inventive
+        session.references.append(doc)
+        return (
+            f"✅ 已添加: {doc.filename}\n"
+            f"   新颖性: {'✓' if for_novelty else '✗'}, "
+            f"创造性: {'✓' if for_inventive else '✗'}"
+        )
+    except Exception as e:
+        return f"❌ 解析失败: {str(e)}"
+
+
+def get_reference_table() -> list[list]:
+    rows = []
+    for r in session.references:
+        rows.append([
+            r.filename,
+            "✓" if r.for_novelty else "",
+            "✓" if r.for_inventive else "",
+        ])
+    return rows
+
+
+def clear_references() -> str:
+    session.references.clear()
+    return "✅ 已清空所有对比文件"
+
+
+async def run_examination(
+    patent_file,
+    model_name,
+    progress=gr.Progress(),
+):
+    if session.patent is None:
+        yield "请先上传并解析专利文件", "", "", ""
+        return
+
+    llm_manager = LLMManager(api_manager.get_active())
+    pipeline = PatentExamPipeline(llm_manager, knowledge_base)
+    session.pipeline = pipeline
+
+    names = ["保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
+
+    def on_progress(name, percent):
+        idx = names.index(name) if name in names else 0
+        progress((idx + 1) / len(names), desc=f"正在审查: {name}")
+
+    pipeline.on_progress = on_progress
+
+    try:
+        state = await pipeline.run(
+            patent=session.patent,
+            references=session.references,
+            model_name=model_name if model_name and model_name != "默认" else None,
+        )
+        session.state = state
+
+        # Build report
+        html_report = generate_html_report(state)
+        md_report = generate_markdown_report(state)
+
+        report_path = os.path.join(tempfile.gettempdir(), "patent_exam_report.html")
+        with open(report_path, "w", encoding="utf-8") as f:
+            f.write(html_report)
+
+        yield "✅ 审查完成!", md_report, report_path, html_report
+    except Exception as e:
+        yield f"❌ 审查失败: {str(e)}", "", "", ""
+
+
+# ============================================================
+# Build Gradio Interface
+# ============================================================
+with gr.Blocks(title="专利审查智能体") as app:
+    gr.Markdown("# 📋 基于大模型的专利审查智能体")
+    gr.Markdown("上传专利文件，系统将按照《专利审查指南（2023）》自动进行逐项审查。")
+
+    with gr.Tabs():
+        # ========== Tab 1: API 管理 ==========
+        with gr.TabItem("🔌 API 管理"):
+            gr.Markdown("### 管理 LLM API 配置")
+            gr.Markdown("支持任意兼容 OpenAI SDK 格式的 API（DeepSeek / GPT / Qwen / 本地部署等）。")
+
+            with gr.Row():
+                api_table = gr.Dataframe(
+                    headers=["名称", "Base URL", "模型", "状态"],
+                    value=refresh_api_list(),
+                    label="当前 API 配置",
+                    interactive=False,
+                )
+
+            with gr.Row():
+                refresh_btn = gr.Button("🔄 刷新列表", variant="secondary")
+                test_btn = gr.Button("🔍 测试连接", variant="secondary")
+                test_result = gr.Textbox(label="测试结果", interactive=False)
+
+            gr.Markdown("---\n### 添加 / 编辑 API 配置")
+            with gr.Row():
+                api_name = gr.Textbox(label="名称", scale=1, placeholder="例如: DeepSeek 主用")
+                api_url = gr.Textbox(label="Base URL", scale=2, placeholder="https://api.deepseek.com")
+            with gr.Row():
+                api_key = gr.Textbox(label="API Key", type="password", scale=2)
+                api_model = gr.Textbox(label="模型名称", scale=1, placeholder="deepseek-chat")
+            with gr.Row():
+                api_add_btn = gr.Button("➕ 添加配置", variant="primary", scale=1)
+                api_delete_name = gr.Textbox(label="删除配置名称", scale=1, placeholder="输入要删除的名称")
+                api_delete_btn = gr.Button("🗑️ 删除", variant="stop", scale=1)
+            api_add_msg = gr.Textbox(label="操作结果", interactive=False)
+
+            # Events
+            refresh_btn.click(fn=refresh_api_list, outputs=api_table)
+            api_add_btn.click(
+                fn=add_api_config,
+                inputs=[api_name, api_url, api_key, api_model],
+                outputs=[api_add_msg, api_table],
+            )
+            api_delete_btn.click(
+                fn=remove_api_config,
+                inputs=api_delete_name,
+                outputs=api_table,
+            )
+            test_btn.click(
+                fn=lambda n: asyncio.run(test_api_connection(n)),
+                inputs=api_name,
+                outputs=test_result,
+            )
+
+        # ========== Tab 2: 专利审查 ==========
+        with gr.TabItem("📄 专利审查"):
+            gr.Markdown("### 步骤 1: 上传专利文件")
+            patent_file = gr.File(
+                label="上传专利文件 (PDF/DOCX/TXT)",
+                file_types=[".pdf", ".docx", ".txt"],
+            )
+            parse_btn = gr.Button("📖 解析专利文件", variant="primary")
+            parse_result = gr.Textbox(label="解析结果", interactive=False)
+
+            gr.Markdown("### 步骤 2: 上传对比文件（可选）")
+            with gr.Row():
+                ref_file = gr.File(
+                    label="选择对比文件",
+                    file_types=[".pdf", ".docx", ".txt"],
+                    scale=2,
+                )
+                with gr.Column(scale=1):
+                    ref_novelty = gr.Checkbox(label="用于新颖性", value=True)
+                    ref_inventive = gr.Checkbox(label="用于创造性", value=False)
+            with gr.Row():
+                ref_add_btn = gr.Button("➕ 添加对比文件", variant="secondary")
+                ref_clear_btn = gr.Button("🗑️ 清空全部", variant="stop")
+            ref_result = gr.Textbox(label="操作结果", interactive=False)
+            ref_table = gr.Dataframe(
+                headers=["文件名", "用于新颖性", "用于创造性"],
+                value=[],
+                label="已添加的对比文件",
+                interactive=False,
+
+            )
+
+            gr.Markdown("### 步骤 3: 选择模型并开始审查")
+            api_names = [c.name for c in api_manager.get_all()]
+            model_selector = gr.Dropdown(
+                choices=api_names if api_names else ["默认"],
+                value=api_names[0] if api_names else "默认",
+                label="LLM 模型",
+            )
+            start_btn = gr.Button("▶️ 开始审查", variant="primary", size="lg")
+            progress_info = gr.Markdown("等待开始...")
+
+            # Events
+            parse_btn.click(fn=parse_patent_file, inputs=patent_file, outputs=parse_result)
+            ref_add_btn.click(
+                fn=add_reference_file,
+                inputs=[ref_file, ref_novelty, ref_inventive],
+                outputs=ref_result,
+            ).then(fn=get_reference_table, outputs=ref_table)
+            ref_clear_btn.click(
+                fn=clear_references,
+                outputs=ref_result,
+            ).then(fn=lambda: [], outputs=ref_table)
+
+            start_btn.click(
+                fn=run_examination,
+                inputs=[patent_file, model_selector],
+                outputs=[
+                    progress_info,
+                    gr.Textbox(label="审查报告 (Markdown)", visible=False),
+                    gr.File(label="下载 HTML 报告", visible=False),
+                    gr.HTML(label="审查报告", visible=True),
+                ],
+            )
+
+        # ========== Tab 3: 历史报告 ==========
+        with gr.TabItem("📊 报告"):
+            gr.Markdown("### 审查报告预览")
+            report_display = gr.HTML(label="审查报告", value="<p style='color:gray;'>尚无审查结果，请先在「专利审查」页面执行审查。</p>")
+            gr.Markdown("---\n💡 提示：审查完成后可在此查看详细报告，或导出为 HTML 文件。")
+
+        # ========== Tab 4: 使用说明 ==========
+        with gr.TabItem("📖 使用说明"):
+            gr.Markdown("""
+            ## 使用说明
+
+            ### 工作流程
+            1. **API 管理** - 配置 LLM API（支持 DeepSeek/GPT/Qwen 等任何 OpenAI 兼容接口）
+            2. **上传专利** - 上传需要审查的专利文件（PDF/DOCX/TXT）
+            3. **上传对比文件** - (可选) 上传用于新颖性和创造性判断的对比文件
+            4. **开始审查** - 系统按顺序执行 6 项审查
+
+            ### 审查顺序
+            | 序号 | 审查项 | 法条 |
+            |------|--------|------|
+            | 1 | 保护客体 | 专利法第2/5/25条 |
+            | 2 | 实用性 | 专利法第22条第4款 |
+            | 3 | 充分公开 | 专利法第26条第3款 |
+            | 4 | 清楚/支持 | 专利法第26条第4款 |
+            | 5 | 新颖性 | 专利法第22条第2款 |
+            | 6 | 创造性 | 专利法第22条第3款 |
+
+            ### 对比文件标注
+            - **用于新颖性**：采用单独对比原则，一份对比文件与权利要求逐一比较
+            - **用于创造性**：采用三步法，可多份文件组合对比
+
+            ### 注意事项
+            - 若新颖性不通过，创造性将被跳过（符合审查实践）
+            - 审查指南知识库基于《专利审查指南（2023）》全文构建
+            """)
+
+    # Refresh API list on tab change
+    app.load(fn=refresh_api_list, outputs=api_table)
+
+
+if __name__ == "__main__":
+    app.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Soft(), share=False)

@@ -1,0 +1,86 @@
+import asyncio
+from typing import Optional
+from openai import AsyncOpenAI, APIError, APITimeoutError
+
+from .config_manager import APIConfig
+
+
+class LLMClient:
+    def __init__(self, config: APIConfig):
+        self.config = config
+        self.client = AsyncOpenAI(
+            base_url=config.base_url.rstrip("/") + "/v1",
+            api_key=config.api_key,
+            timeout=config.timeout,
+        )
+
+    async def chat(
+        self,
+        messages: list[dict],
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+        response_format: Optional[dict] = None,
+    ) -> str:
+        kwargs = dict(
+            model=self.config.model,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        if response_format:
+            kwargs["response_format"] = response_format
+
+        try:
+            resp = await self.client.chat.completions.create(**kwargs)
+            return resp.choices[0].message.content or ""
+        except APITimeoutError:
+            raise RuntimeError(f"API 请求超时 (>{self.config.timeout}s)")
+        except APIError as e:
+            raise RuntimeError(f"API 错误 ({e.status_code}): {e.message}")
+        except Exception as e:
+            raise RuntimeError(f"LLM 调用失败: {str(e)}")
+
+    async def test_connection(self) -> str:
+        try:
+            resp = await self.client.chat.completions.create(
+                model=self.config.model,
+                messages=[{"role": "user", "content": "回复 OK"}],
+                max_tokens=10,
+            )
+            return resp.choices[0].message.content or ""
+        except Exception as e:
+            raise RuntimeError(f"连接测试失败: {str(e)}")
+
+    @staticmethod
+    async def test_config(config: APIConfig) -> str:
+        client = LLMClient(config)
+        return await client.test_connection()
+
+
+class LLMManager:
+    def __init__(self, configs: list[APIConfig]):
+        self.configs = configs
+        self._client_cache: dict[str, LLMClient] = {}
+
+    def get_client(self, name: Optional[str] = None) -> LLMClient:
+        if name:
+            config = next((c for c in self.configs if c.name == name), None)
+            if not config:
+                raise ValueError(f"API配置 '{name}' 不存在")
+        else:
+            config = next((c for c in self.configs if c.is_active), None)
+            if not config:
+                raise ValueError("没有可用的API配置")
+
+        if config.name not in self._client_cache:
+            self._client_cache[config.name] = LLMClient(config)
+        return self._client_cache[config.name]
+
+    async def chat(
+        self,
+        messages: list[dict],
+        model_name: Optional[str] = None,
+        **kwargs,
+    ) -> str:
+        client = self.get_client(model_name)
+        return await client.chat(messages, **kwargs)
