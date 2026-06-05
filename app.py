@@ -4,6 +4,7 @@ import tempfile
 import json
 import time
 import uuid
+import traceback
 from typing import Optional
 
 import gradio as gr
@@ -155,7 +156,7 @@ async def run_examination(
     progress=gr.Progress(),
 ):
     if session.patent is None:
-        yield "请先上传并解析专利文件", "等待开始...", "", "", ""
+        yield "请先上传并解析专利文件", "等待开始...", None, ""
         return
 
     # Create persistent task
@@ -207,7 +208,8 @@ async def run_examination(
             session.state = state
             await event_queue.put(("done", state))
         except Exception as e:
-            await event_queue.put(("error", str(e)))
+            tb = traceback.format_exc()
+            await event_queue.put(("error", f"{str(e)}\n\n```\n{tb}\n```"))
 
     pipeline_task = asyncio.create_task(run_pipeline())
 
@@ -222,7 +224,7 @@ async def run_examination(
             live_lines.append(f"- ⏳ {phase}")
             now = time.time()
             if now - last_yield > 0.15 or "审查完成" in phase:
-                yield f"⏳ 正在审查: {name}", flush_live(), "", "", ""
+                yield f"⏳ 正在审查: {name}", flush_live(), None, ""
                 last_yield = now
 
         elif item[0] == "token":
@@ -236,7 +238,7 @@ async def run_examination(
                 display = token_buffer.replace("\n", "\n  ")
                 live_lines.append(f"📝 `{display}`")
                 token_buffer = ""
-                yield f"⏳ LLM 响应中... ({name})", flush_live(), "", "", ""
+                yield f"⏳ LLM 响应中... ({name})", flush_live(), None, ""
                 last_yield = now
 
         elif item[0] == "done":
@@ -260,10 +262,11 @@ async def run_examination(
                 ]
                 storage.complete_task(task_id, results_list, html_report, md_report)
 
-                yield "✅ 审查完成!", flush_live(), md_report, report_path, html_report
+                yield "✅ 审查完成!", flush_live(), report_path, html_report
             except Exception as e:
-                storage.fail_task(task_id, str(e))
-                yield f"❌ 报告生成失败: {str(e)}", flush_live(), "", "", ""
+                tb = traceback.format_exc()
+                storage.fail_task(task_id, f"{str(e)}\n{tb}")
+                yield f"❌ 报告生成失败: {str(e)}", flush_live(), None, ""
             break
 
         elif item[0] == "error":
@@ -272,7 +275,7 @@ async def run_examination(
                 live_lines.append(f"📝 `{token_buffer}`")
             live_lines.append(f"❌ **错误**: {msg}")
             storage.fail_task(task_id, msg)
-            yield f"❌ 审查失败: {msg}", flush_live(), "", "", ""
+            yield f"❌ 审查失败: {msg}", flush_live(), None, ""
             break
 
 
@@ -426,8 +429,23 @@ with gr.Blocks(title="专利审查智能体") as app:
                 label="LLM 模型",
             )
             start_btn = gr.Button("▶️ 开始审查", variant="primary", size="lg")
+
+            # ---- Output area ----
             progress_info = gr.Markdown("等待开始...")
-            live_output = gr.Markdown("等待开始...")
+            gr.Markdown("### 审查实况")
+            live_output = gr.Markdown(
+                "等待开始...",
+                height=400,
+                elem_id="live_output",
+            )
+            gr.Markdown("---")
+            gr.Markdown("### 审查报告")
+            report_download = gr.File(label="下载 HTML 报告", visible=False)
+            report_display = gr.HTML(
+                label="审查报告",
+                value="<p style='color:gray;'>审查完成后将在此显示报告。</p>",
+                height=500,
+            )
 
             # Events
             parse_btn.click(fn=parse_patent_file, inputs=patent_file, outputs=parse_result)
@@ -447,9 +465,8 @@ with gr.Blocks(title="专利审查智能体") as app:
                 outputs=[
                     progress_info,
                     live_output,
-                    gr.Textbox(label="审查报告 (Markdown)", visible=False),
-                    gr.File(label="下载 HTML 报告", visible=False),
-                    gr.HTML(label="审查报告", visible=True),
+                    report_download,
+                    report_display,
                 ],
             )
 
