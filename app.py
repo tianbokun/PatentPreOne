@@ -707,7 +707,7 @@ with gr.Blocks(title="专利审查智能体") as app:
         login_mode = gr.Radio(["登录", "注册"], value="登录", label="", elem_id="login_tabs")
 
         with gr.Column(visible=True) as login_form:
-            login_username = gr.Textbox(label="用户名 / 邮箱", placeholder="请输入用户名")
+            login_username = gr.Textbox(label="用户名 / 邮箱", placeholder="请输入用户名", elem_id="login_username")
             login_password = gr.Textbox(label="密码", type="password", placeholder="请输入密码")
             remember_me = gr.Checkbox(label="记住密码", value=True)
             login_btn = gr.Button("🔑 登录", variant="primary", size="lg")
@@ -731,6 +731,7 @@ with gr.Blocks(title="专利审查智能体") as app:
     # ---- Session persistence (hidden components) ----
     session_storage = gr.Textbox(visible=False, elem_id="session_storage")
     auto_login_trigger = gr.Textbox(visible=False, elem_id="auto_login_trigger")
+    _js_bridge = gr.Textbox(visible=False)
 
 
 
@@ -919,16 +920,20 @@ with gr.Blocks(title="专利审查智能体") as app:
         inputs=[user_state],
         outputs=model_selector,
     ).success(
+        fn=lambda: "",
         js="""
 () => {
-    var el = document.querySelector('#session_storage input, #session_storage textarea');
+    var el = document.querySelector('#session_storage input');
     var token = el ? el.value : '';
     if (token) localStorage.setItem('patent_session', token);
-    var u_el = document.querySelector('#login_username input, #login_username textarea');
+    var u_el = document.querySelector('#login_username input');
     var u = u_el ? u_el.value : '';
     if (u) localStorage.setItem('patent_username', u);
+    return [''];
 }
-"""
+""",
+        inputs=[],
+        outputs=[_js_bridge],
     )
     register_btn.click(fn=do_register, inputs=[reg_username, reg_password, reg_confirm], outputs=login_msg)
 
@@ -962,12 +967,16 @@ with gr.Blocks(title="专利审查智能体") as app:
         inputs=[user_state],
         outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_greeting, live_output, user_state],
     ).success(
+        fn=lambda: "",
         js="""
 () => {
     localStorage.removeItem('patent_session');
     localStorage.removeItem('patent_username');
+    return [''];
 }
-"""
+""",
+        inputs=[],
+        outputs=[_js_bridge],
     )
 
     # ---- API Management (Tab 1) ----
@@ -1081,11 +1090,13 @@ with gr.Blocks(title="专利审查智能体") as app:
     history_table.select(fn=_on_row_select, inputs=[user_state], outputs=[report_preview, history_status, task_id_view])
 
     # ---- Auto-login + remember username (page load) ----
-    app.load(js="""
+    app.load(
+        fn=lambda: "",
+        js="""
 () => {
     var u = localStorage.getItem('patent_username');
     if (u) {
-        var el = document.querySelector('#login_username input, #login_username textarea');
+        var el = document.querySelector('#login_username input');
         if (el) {
             Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(el, u);
             el.dispatchEvent(new Event('input', {bubbles: true}));
@@ -1093,14 +1104,18 @@ with gr.Blocks(title="专利审查智能体") as app:
     }
     var token = localStorage.getItem('patent_session');
     if (token) {
-        var el = document.querySelector('#auto_login_trigger input, #auto_login_trigger textarea');
+        var el = document.querySelector('#auto_login_trigger input');
         if (el) {
             Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(el, token);
             el.dispatchEvent(new Event('input', {bubbles: true}));
         }
     }
+    return [''];
 }
-""")
+""",
+        inputs=[],
+        outputs=[_js_bridge],
+    )
 
 if __name__ == "__main__":
     app.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Soft(), share=False, css=CUSTOM_CSS)
