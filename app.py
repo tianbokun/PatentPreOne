@@ -37,11 +37,12 @@ def refresh_api_list() -> list[list]:
     return rows
 
 
-def add_api_config(name, base_url, api_key, model):
-    if not name or not base_url or not api_key or not model:
+def add_api_config(name, base_url, api_key, model, model_fallback):
+    model_name = model if model and model != "(无可用模型)" else model_fallback
+    if not name or not base_url or not api_key or not model_name:
         return "请填写所有字段", refresh_api_list()
     try:
-        api_manager.add(APIConfig(name=name, base_url=base_url, api_key=api_key, model=model))
+        api_manager.add(APIConfig(name=name, base_url=base_url, api_key=api_key, model=model_name))
         return f"✅ 已添加: {name}", refresh_api_list()
     except ValueError as e:
         return f"❌ {e}", refresh_api_list()
@@ -52,15 +53,37 @@ def remove_api_config(name):
     return refresh_api_list()
 
 
-async def test_api_connection(name):
-    config = api_manager.get_by_name(name)
-    if not config:
-        return "❌ 配置不存在"
+async def test_and_fetch_models(name, base_url, api_key):
+    if not name or not base_url or not api_key:
+        return "请填写名称、Base URL 和 API Key", [], gr.update(visible=False), gr.update(visible=True, value="")
+
+    config = APIConfig(name=name, base_url=base_url, api_key=api_key, model="test")
     try:
-        result = await LLMClient.test_config(config)
-        return f"✅ 连接成功: {result}"
+        result, models = await LLMClient.test_and_fetch_models(config)
+        if models:
+            models.sort()
+            msg = f"✅ 连接成功！可用模型 ({len(models)} 个)：请从下拉列表选择"
+            return (
+                msg,
+                models,
+                gr.update(choices=models, value=models[0], interactive=True, visible=True),
+                gr.update(visible=False),
+            )
+        else:
+            msg = f"✅ 连接成功: {result}\n⚠️ 该 API 不支持自动获取模型列表，请在下方手动输入模型名称"
+            return (
+                msg,
+                [],
+                gr.update(visible=False),
+                gr.update(visible=True, value=""),
+            )
     except Exception as e:
-        return f"❌ 连接失败: {str(e)}"
+        return (
+            f"❌ 连接失败: {str(e)}",
+            [],
+            gr.update(visible=False),
+            gr.update(visible=True, value=""),
+        )
 
 
 # ============================================================
@@ -186,16 +209,31 @@ with gr.Blocks(title="专利审查智能体") as app:
 
             with gr.Row():
                 refresh_btn = gr.Button("🔄 刷新列表", variant="secondary")
-                test_btn = gr.Button("🔍 测试连接", variant="secondary")
-                test_result = gr.Textbox(label="测试结果", interactive=False)
 
-            gr.Markdown("---\n### 添加 / 编辑 API 配置")
+            gr.Markdown("---\n### 添加 API 配置")
             with gr.Row():
                 api_name = gr.Textbox(label="名称", scale=1, placeholder="例如: DeepSeek 主用")
                 api_url = gr.Textbox(label="Base URL", scale=2, placeholder="https://api.deepseek.com")
             with gr.Row():
                 api_key = gr.Textbox(label="API Key", type="password", scale=2)
-                api_model = gr.Textbox(label="模型名称", scale=1, placeholder="deepseek-chat")
+            with gr.Row():
+                test_fetch_btn = gr.Button("🔍 测试连接并获取模型列表", variant="primary", scale=1)
+            test_result = gr.Textbox(label="测试结果", interactive=False)
+            with gr.Row():
+                api_model_dropdown = gr.Dropdown(
+                    label="选择模型",
+                    choices=[],
+                    value=None,
+                    interactive=False,
+                    visible=False,
+                    scale=2,
+                )
+                api_model_fallback = gr.Textbox(
+                    label="手动输入模型名称",
+                    placeholder="deepseek-chat",
+                    visible=True,
+                    scale=2,
+                )
             with gr.Row():
                 api_add_btn = gr.Button("➕ 添加配置", variant="primary", scale=1)
                 api_delete_name = gr.Textbox(label="删除配置名称", scale=1, placeholder="输入要删除的名称")
@@ -206,7 +244,7 @@ with gr.Blocks(title="专利审查智能体") as app:
             refresh_btn.click(fn=refresh_api_list, outputs=api_table)
             api_add_btn.click(
                 fn=add_api_config,
-                inputs=[api_name, api_url, api_key, api_model],
+                inputs=[api_name, api_url, api_key, api_model_dropdown, api_model_fallback],
                 outputs=[api_add_msg, api_table],
             )
             api_delete_btn.click(
@@ -214,18 +252,18 @@ with gr.Blocks(title="专利审查智能体") as app:
                 inputs=api_delete_name,
                 outputs=api_table,
             )
-            test_btn.click(
-                fn=lambda n: asyncio.run(test_api_connection(n)),
-                inputs=api_name,
-                outputs=test_result,
+            test_fetch_btn.click(
+                fn=lambda n, u, k: asyncio.run(test_and_fetch_models(n, u, k)),
+                inputs=[api_name, api_url, api_key],
+                outputs=[test_result, api_model_dropdown, api_model_dropdown, api_model_fallback],
             )
 
         # ========== Tab 2: 专利审查 ==========
         with gr.TabItem("📄 专利审查"):
             gr.Markdown("### 步骤 1: 上传专利文件")
             patent_file = gr.File(
-                label="上传专利文件 (PDF/DOCX/TXT)",
-                file_types=[".pdf", ".docx", ".txt"],
+                label="上传专利文件 (PDF/DOC/DOCX/TXT)",
+                file_types=[".pdf", ".doc", ".docx", ".txt"],
             )
             parse_btn = gr.Button("📖 解析专利文件", variant="primary")
             parse_result = gr.Textbox(label="解析结果", interactive=False)
@@ -234,7 +272,7 @@ with gr.Blocks(title="专利审查智能体") as app:
             with gr.Row():
                 ref_file = gr.File(
                     label="选择对比文件",
-                    file_types=[".pdf", ".docx", ".txt"],
+                    file_types=[".pdf", ".doc", ".docx", ".txt"],
                     scale=2,
                 )
                 with gr.Column(scale=1):

@@ -51,10 +51,29 @@ class LLMClient:
         except Exception as e:
             raise RuntimeError(f"连接测试失败: {str(e)}")
 
+    async def fetch_models(self) -> list[str]:
+        try:
+            resp = await self.client.models.list()
+            return [m.id for m in resp.data]
+        except Exception:
+            raise RuntimeError(
+                "该 API 不支持自动获取模型列表，请手动输入模型名称。"
+            )
+
     @staticmethod
     async def test_config(config: APIConfig) -> str:
         client = LLMClient(config)
         return await client.test_connection()
+
+    @staticmethod
+    async def test_and_fetch_models(config: APIConfig) -> tuple[str, list[str]]:
+        client = LLMClient(config)
+        result = await client.test_connection()
+        try:
+            models = await client.fetch_models()
+            return result, models
+        except RuntimeError:
+            return result, []
 
 
 class LLMManager:
