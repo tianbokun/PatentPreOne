@@ -30,9 +30,15 @@ class TaskManager:
                     completed_at TEXT DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'running',
                     results_json TEXT DEFAULT '',
-                    error_message TEXT DEFAULT ''
+                    error_message TEXT DEFAULT '',
+                    live_output TEXT DEFAULT ''
                 )
             """)
+            # Migration: add live_output if upgrading from old schema
+            try:
+                conn.execute("ALTER TABLE tasks ADD COLUMN live_output TEXT DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass
 
     # ---- CRUD ----
 
@@ -99,6 +105,13 @@ class TaskManager:
             with open(report_file, "r", encoding="utf-8") as f:
                 return f.read()
         return "<p style='color:gray;'>报告文件未找到</p>"
+
+    def update_live_output(self, task_id: str, text: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE tasks SET live_output=? WHERE task_id=?",
+                (text[:5000], task_id),
+            )
 
     @staticmethod
     def summarize_results(results: list[dict]) -> str:

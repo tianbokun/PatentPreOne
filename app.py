@@ -5,6 +5,7 @@ import json
 import time
 import uuid
 import traceback
+import html
 from typing import Optional
 
 import gradio as gr
@@ -248,6 +249,9 @@ async def run_examination(
                 live_lines.append(f"📝 `{token_buffer}`")
             token_buffer = ""
 
+            full_log = "\n".join(live_lines[-200:])
+            storage.update_live_output(task_id, full_log)
+
             try:
                 html_report = generate_html_report(state)
                 md_report = generate_markdown_report(state)
@@ -274,6 +278,8 @@ async def run_examination(
             if token_buffer.strip():
                 live_lines.append(f"📝 `{token_buffer}`")
             live_lines.append(f"❌ **错误**: {msg}")
+            full_log = "\n".join(live_lines[-200:])
+            storage.update_live_output(task_id, full_log)
             storage.fail_task(task_id, msg)
             yield f"❌ 审查失败: {msg}", flush_live(), None, ""
             break
@@ -301,13 +307,88 @@ def load_history() -> list[list]:
 
 
 def view_task(task_id: str) -> tuple[str, str]:
-    """View a task report. Returns (html, status_display)."""
+    """View a task report with input/process/result sections. Returns (html, status_display)."""
     task = storage.get_task(task_id)
     if task is None:
         return "<p style='color:red;'>任务不存在</p>", "❌ 任务不存在"
-    status_icon = {"running": "⏳ 进行中", "completed": "✅ 完成", "failed": "❌ 失败"}.get(task["status"], task["status"])
-    html = storage.get_report_html(task_id)
-    return html, status_icon
+
+    status_map = {"running": "⏳ 进行中", "completed": "✅ 完成", "failed": "❌ 失败"}
+    status_icon = status_map.get(task["status"], task["status"])
+
+    # --- Input Info ---
+    input_html = f"""
+    <div style="border:1px solid #d0d0d0;border-radius:8px;padding:16px;margin-bottom:16px;background:#fafafa;">
+        <h4 style="margin:0 0 12px 0;">📋 输入信息</h4>
+        <table style="width:100%;border-collapse:collapse;font-size:14px;">
+            <tr><td style="padding:4px 8px;font-weight:bold;width:120px;color:#555;">专利名称</td><td>{task['patent_name'] or '-'}</td></tr>
+            <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">文件名</td><td>{task['patent_filename'] or '-'}</td></tr>
+            <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">模型</td><td>{task['model_name'] or '-'}</td></tr>
+            <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">开始时间</td><td>{task['created_at'] or '-'}</td></tr>
+            <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">完成时间</td><td>{task['completed_at'] or '进行中...'}</td></tr>
+        </table>
+    </div>
+    """
+
+    # --- Process Info ---
+    live = (task.get("live_output") or "").strip()
+    if live:
+        escaped = html.escape(live)
+        process_html = f"""
+        <div style="border:1px solid #d0d0d0;border-radius:8px;padding:16px;margin-bottom:16px;background:#fafafa;">
+            <h4 style="margin:0 0 12px 0;">🔄 过程信息</h4>
+            <pre style="background:#f0f0f0;padding:12px;border-radius:4px;max-height:400px;overflow:auto;white-space:pre-wrap;font-size:13px;line-height:1.5;margin:0;">{escaped}</pre>
+        </div>
+        """
+    else:
+        hint = "⏳ 审查进行中，尚无过程记录" if task["status"] == "running" else "无过程记录"
+        process_html = f"""
+        <div style="border:1px solid #d0d0d0;border-radius:8px;padding:16px;margin-bottom:16px;background:#fafafa;">
+            <h4 style="margin:0 0 12px 0;">🔄 过程信息</h4>
+            <p style="color:gray;margin:0;">{hint}</p>
+        </div>
+        """
+
+    # --- Result Info ---
+    if task["status"] == "completed":
+        results = json.loads(task["results_json"]) if task["results_json"] else []
+        count_total = len(results)
+        count_pass = sum(1 for r in results if r.get("passed"))
+        count_fail = count_total - count_pass
+        summary_line = f"共计 {count_total} 项审查 | ✅ 通过 {count_pass} | ❌ 不通过 {count_fail}"
+        report_content = storage.get_report_html(task_id)
+        result_html = f"""
+        <div style="border:1px solid #c3e6cb;border-radius:8px;padding:16px;margin-bottom:16px;background:#f6fff6;">
+            <h4 style="margin:0 0 12px 0;color:#155724;">✅ 结果信息</h4>
+            <p style="margin:0 0 8px 0;font-weight:bold;">{summary_line}</p>
+            <div style="border-top:1px solid #c3e6cb;padding-top:12px;">
+                {report_content}
+            </div>
+        </div>
+        """
+    elif task["status"] == "failed":
+        error = (task.get("error_message") or "未知错误")
+        result_html = f"""
+        <div style="border:1px solid #f5c6cb;border-radius:8px;padding:16px;margin-bottom:16px;background:#fff6f6;">
+            <h4 style="margin:0 0 12px 0;color:#721c24;">❌ 结果信息</h4>
+            <pre style="background:#ffe8e8;padding:12px;border-radius:4px;white-space:pre-wrap;color:#721c24;font-size:13px;margin:0;overflow:auto;">{html.escape(error)}</pre>
+        </div>
+        """
+    else:
+        result_html = f"""
+        <div style="border:1px solid #ffeeba;border-radius:8px;padding:16px;margin-bottom:16px;background:#fffef5;">
+            <h4 style="margin:0 0 12px 0;color:#856404;">⏳ 结果信息</h4>
+            <p style="margin:0;color:#856404;">审查正在进行中，请稍后刷新查看。</p>
+        </div>
+        """
+
+    full_html = f"""
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:960px;margin:0 auto;">
+        {input_html}
+        {process_html}
+        {result_html}
+    </div>
+    """
+    return full_html, status_icon
 
 
 def delete_task_handler(task_id: str) -> tuple[list[list], str]:
