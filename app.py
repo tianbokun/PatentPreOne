@@ -929,7 +929,7 @@ with gr.Blocks(title="专利审查智能体") as app:
     var u_el = document.querySelector('#login_username input');
     var u = u_el ? u_el.value : '';
     if (u) localStorage.setItem('patent_username', u);
-    return [''];
+    return [];
 }
 """,
         inputs=[],
@@ -972,7 +972,7 @@ with gr.Blocks(title="专利审查智能体") as app:
 () => {
     localStorage.removeItem('patent_session');
     localStorage.removeItem('patent_username');
-    return [''];
+    return [];
 }
 """,
         inputs=[],
@@ -1110,7 +1110,7 @@ with gr.Blocks(title="专利审查智能体") as app:
             el.dispatchEvent(new Event('input', {bubbles: true}));
         }
     }
-    return [''];
+    return [];
 }
 """,
         inputs=[],
