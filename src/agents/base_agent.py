@@ -1,6 +1,6 @@
 import json
 import os
-from typing import Optional
+from typing import Callable, Optional
 
 from src.llm.client import LLMManager
 from src.pipeline.state import PipelineState, ExamResult
@@ -99,6 +99,7 @@ class BaseExaminerAgent:
         references: list[ReferenceDocument],
         state: PipelineState,
         model_name: Optional[str] = None,
+        on_token: Optional[Callable[[str], None]] = None,
     ) -> ExamResult:
         system_prompt = self.load_system_prompt()
         user_message = self.build_user_message(patent, references, state)
@@ -128,9 +129,10 @@ class BaseExaminerAgent:
         ]
 
         try:
-            response = await self.llm.chat(
+            response = await self.llm.chat_stream(
                 messages=messages,
                 model_name=model_name,
+                on_token=on_token,
                 temperature=0.2,
             )
             return self.parse_response(response)

@@ -1,5 +1,5 @@
 import asyncio
-from typing import Optional
+from typing import AsyncIterator, Callable, Optional
 from openai import AsyncOpenAI, APIError, APITimeoutError
 
 from .config_manager import APIConfig
@@ -39,6 +39,44 @@ class LLMClient:
             raise RuntimeError(f"API 错误 ({e.status_code}): {e.message}")
         except Exception as e:
             raise RuntimeError(f"LLM 调用失败: {str(e)}")
+
+    async def chat_stream(
+        self,
+        messages: list[dict],
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+    ) -> AsyncIterator[str]:
+        try:
+            resp = await self.client.chat.completions.create(
+                model=self.config.model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=True,
+            )
+            async for chunk in resp:
+                delta = chunk.choices[0].delta if chunk.choices else None
+                if delta and delta.content:
+                    yield delta.content
+        except APITimeoutError:
+            raise RuntimeError(f"API 请求超时 (>{self.config.timeout}s)")
+        except APIError as e:
+            raise RuntimeError(f"API 错误 ({e.status_code}): {e.message}")
+        except Exception as e:
+            raise RuntimeError(f"LLM 流式调用失败: {str(e)}")
+
+    async def chat_stream_with_callback(
+        self,
+        messages: list[dict],
+        on_token: Callable[[str], None],
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+    ) -> str:
+        full = ""
+        async for token in self.chat_stream(messages, temperature, max_tokens):
+            full += token
+            on_token(token)
+        return full
 
     async def test_connection(self) -> str:
         try:
@@ -102,4 +140,16 @@ class LLMManager:
         **kwargs,
     ) -> str:
         client = self.get_client(model_name)
+        return await client.chat(messages, **kwargs)
+
+    async def chat_stream(
+        self,
+        messages: list[dict],
+        on_token: Optional[Callable[[str], None]] = None,
+        model_name: Optional[str] = None,
+        **kwargs,
+    ) -> str:
+        client = self.get_client(model_name)
+        if on_token:
+            return await client.chat_stream_with_callback(messages, on_token, **kwargs)
         return await client.chat(messages, **kwargs)

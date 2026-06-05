@@ -18,7 +18,9 @@ class PatentExamPipeline:
     def __init__(self, llm_manager: LLMManager, knowledge_base: KnowledgeBase):
         self.llm = llm_manager
         self.kb = knowledge_base
-        self.on_progress: Optional[Callable[[str, int], None]] = None
+        self.on_progress: Optional[Callable[[str, float], None]] = None
+        self.on_phase: Optional[Callable[[str, str], None]] = None
+        self.on_token: Optional[Callable[[str, str], None]] = None
         self._cancelled = False
 
     def cancel(self):
@@ -49,12 +51,33 @@ class PatentExamPipeline:
             if self.on_progress:
                 self.on_progress(name, 0)
 
+            if self.on_phase:
+                self.on_phase(name, "构建查询")
+            if self.on_phase:
+                self.on_phase(name, "检索审查指南")
+
+            # Build token callback for this agent
+            def _make_token_cb(agent_name: str = name):
+                def _cb(token: str):
+                    if self.on_token:
+                        self.on_token(agent_name, token)
+                return _cb
+
+            token_cb = _make_token_cb()
+
+            if self.on_phase:
+                self.on_phase(name, "调用 LLM")
+
             result = await agent.examine(
                 patent=patent,
                 references=references,
                 state=state,
                 model_name=model_name,
+                on_token=token_cb,
             )
+
+            if self.on_phase:
+                self.on_phase(name, f"审查完成: {result.status}")
 
             setattr(state, attr_name, result)
 

@@ -2,6 +2,7 @@ import asyncio
 import os
 import tempfile
 import json
+import time
 from typing import Optional
 
 import gradio as gr
@@ -150,7 +151,7 @@ async def run_examination(
     progress=gr.Progress(),
 ):
     if session.patent is None:
-        yield "请先上传并解析专利文件", "", "", ""
+        yield "请先上传并解析专利文件", "等待开始...", "", "", ""
         return
 
     llm_manager = LLMManager(api_manager.get_active())
@@ -159,31 +160,99 @@ async def run_examination(
 
     names = ["保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
 
+    # Streaming event queue
+    event_queue: asyncio.Queue = asyncio.Queue()
+
     def on_progress(name, percent):
         idx = names.index(name) if name in names else 0
         progress((idx + 1) / len(names), desc=f"正在审查: {name}")
 
+    def on_phase(name, phase):
+        event_queue.put_nowait(("phase", name, phase))
+
+    def on_token(name, token):
+        event_queue.put_nowait(("token", name, token))
+
     pipeline.on_progress = on_progress
+    pipeline.on_phase = on_phase
+    pipeline.on_token = on_token
 
-    try:
-        state = await pipeline.run(
-            patent=session.patent,
-            references=session.references,
-            model_name=model_name if model_name and model_name != "默认" else None,
-        )
-        session.state = state
+    # Live output buffer
+    live_lines = []
+    token_buffer = ""
+    current_name = ""
+    last_yield = 0.0
 
-        # Build report
-        html_report = generate_html_report(state)
-        md_report = generate_markdown_report(state)
+    def flush_live() -> str:
+        return "\n".join(live_lines[-40:])
 
-        report_path = os.path.join(tempfile.gettempdir(), "patent_exam_report.html")
-        with open(report_path, "w", encoding="utf-8") as f:
-            f.write(html_report)
+    async def run_pipeline():
+        try:
+            state = await pipeline.run(
+                patent=session.patent,
+                references=session.references,
+                model_name=model_name if model_name and model_name != "默认" else None,
+            )
+            session.state = state
+            await event_queue.put(("done", state))
+        except Exception as e:
+            await event_queue.put(("error", str(e)))
 
-        yield "✅ 审查完成!", md_report, report_path, html_report
-    except Exception as e:
-        yield f"❌ 审查失败: {str(e)}", "", "", ""
+    pipeline_task = asyncio.create_task(run_pipeline())
+
+    while True:
+        item = await event_queue.get()
+
+        if item[0] == "phase":
+            _, name, phase = item
+            if name != current_name:
+                current_name = name
+                live_lines.append(f"---\n## 🔍 审查: {name}")
+            live_lines.append(f"- ⏳ {phase}")
+            now = time.time()
+            if now - last_yield > 0.15 or "审查完成" in phase:
+                yield f"⏳ 正在审查: {name}", flush_live(), "", "", ""
+                last_yield = now
+
+        elif item[0] == "token":
+            _, name, token = item
+            token_buffer += token
+            if current_name != name:
+                current_name = name
+                live_lines.append(f"---\n## 🔍 审查: {name}")
+            now = time.time()
+            if (now - last_yield > 0.3) or ("\n" in token):
+                display = token_buffer.replace("\n", "\n  ")
+                live_lines.append(f"📝 `{display}`")
+                token_buffer = ""
+                yield f"⏳ LLM 响应中... ({name})", flush_live(), "", "", ""
+                last_yield = now
+
+        elif item[0] == "done":
+            _, state = item
+            # Flush remaining tokens
+            if token_buffer.strip():
+                live_lines.append(f"📝 `{token_buffer}`")
+            token_buffer = ""
+
+            try:
+                html_report = generate_html_report(state)
+                md_report = generate_markdown_report(state)
+                report_path = os.path.join(tempfile.gettempdir(), "patent_exam_report.html")
+                with open(report_path, "w", encoding="utf-8") as f:
+                    f.write(html_report)
+                yield "✅ 审查完成!", flush_live(), md_report, report_path, html_report
+            except Exception as e:
+                yield f"❌ 报告生成失败: {str(e)}", flush_live(), "", "", ""
+            break
+
+        elif item[0] == "error":
+            _, msg = item
+            if token_buffer.strip():
+                live_lines.append(f"📝 `{token_buffer}`")
+            live_lines.append(f"❌ **错误**: {msg}")
+            yield f"❌ 审查失败: {msg}", flush_live(), "", "", ""
+            break
 
 
 # ============================================================
@@ -299,6 +368,7 @@ with gr.Blocks(title="专利审查智能体") as app:
             )
             start_btn = gr.Button("▶️ 开始审查", variant="primary", size="lg")
             progress_info = gr.Markdown("等待开始...")
+            live_output = gr.Markdown("等待开始...")
 
             # Events
             parse_btn.click(fn=parse_patent_file, inputs=patent_file, outputs=parse_result)
@@ -317,6 +387,7 @@ with gr.Blocks(title="专利审查智能体") as app:
                 inputs=[patent_file, model_selector],
                 outputs=[
                     progress_info,
+                    live_output,
                     gr.Textbox(label="审查报告 (Markdown)", visible=False),
                     gr.File(label="下载 HTML 报告", visible=False),
                     gr.HTML(label="审查报告", visible=True),
