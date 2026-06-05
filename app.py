@@ -3,6 +3,7 @@ import os
 import tempfile
 import json
 import time
+import uuid
 from typing import Optional
 
 import gradio as gr
@@ -14,6 +15,7 @@ from src.rag.knowledge_base import KnowledgeBase
 from src.pipeline.orchestrator import PatentExamPipeline
 from src.pipeline.state import PipelineState
 from src.reporter.generator import generate_html_report, generate_markdown_report
+from src.storage.manager import TaskManager
 
 # Global instances
 api_manager = APIConfigManager()
@@ -24,6 +26,8 @@ try:
     knowledge_base.build()
 except Exception as e:
     print(f"KB init warning (lazy): {e}")
+
+storage = TaskManager()
 
 
 # ============================================================
@@ -154,6 +158,13 @@ async def run_examination(
         yield "请先上传并解析专利文件", "等待开始...", "", "", ""
         return
 
+    # Create persistent task
+    task_id = storage.create_task(
+        patent_name=session.patent.title or session.patent.filename,
+        patent_filename=session.patent.filename,
+        model_name=model_name,
+    )
+
     llm_manager = LLMManager(api_manager.get_active())
     pipeline = PatentExamPipeline(llm_manager, knowledge_base)
     session.pipeline = pipeline
@@ -241,8 +252,17 @@ async def run_examination(
                 report_path = os.path.join(tempfile.gettempdir(), "patent_exam_report.html")
                 with open(report_path, "w", encoding="utf-8") as f:
                     f.write(html_report)
+
+                # Persist to SQLite
+                results_list = [
+                    {"name": r.name, "status": r.status, "passed": r.passed, "summary": r.summary}
+                    for r in state.results
+                ]
+                storage.complete_task(task_id, results_list, html_report, md_report)
+
                 yield "✅ 审查完成!", flush_live(), md_report, report_path, html_report
             except Exception as e:
+                storage.fail_task(task_id, str(e))
                 yield f"❌ 报告生成失败: {str(e)}", flush_live(), "", "", ""
             break
 
@@ -251,8 +271,47 @@ async def run_examination(
             if token_buffer.strip():
                 live_lines.append(f"📝 `{token_buffer}`")
             live_lines.append(f"❌ **错误**: {msg}")
+            storage.fail_task(task_id, msg)
             yield f"❌ 审查失败: {msg}", flush_live(), "", "", ""
             break
+
+
+# ============================================================
+# Tab 3: 报告 / 历史记录
+# ============================================================
+def load_history() -> list[list]:
+    tasks = storage.list_tasks(100)
+    rows = []
+    for t in tasks:
+        results = json.loads(t["results_json"]) if t["results_json"] else []
+        summary = TaskManager.summarize_results(results) if results else ""
+        rows.append([
+            t["task_id"],
+            t["patent_name"],
+            t["model_name"],
+            t["created_at"],
+            t["completed_at"],
+            {"running": "⏳ 进行中", "completed": "✅ 完成", "failed": "❌ 失败"}.get(t["status"], t["status"]),
+            summary,
+        ])
+    return rows
+
+
+def view_task(task_id: str) -> tuple[str, str]:
+    """View a task report. Returns (html, status_display)."""
+    task = storage.get_task(task_id)
+    if task is None:
+        return "<p style='color:red;'>任务不存在</p>", "❌ 任务不存在"
+    status_icon = {"running": "⏳ 进行中", "completed": "✅ 完成", "failed": "❌ 失败"}.get(task["status"], task["status"])
+    html = storage.get_report_html(task_id)
+    return html, status_icon
+
+
+def delete_task_handler(task_id: str) -> tuple[list[list], str]:
+    if not task_id:
+        return load_history(), "请输入任务 ID"
+    storage.delete_task(task_id)
+    return load_history(), f"✅ 已删除: {task_id}"
 
 
 # ============================================================
@@ -394,11 +453,30 @@ with gr.Blocks(title="专利审查智能体") as app:
                 ],
             )
 
-        # ========== Tab 3: 历史报告 ==========
+        # ========== Tab 3: 报告 / 历史记录 ==========
         with gr.TabItem("📊 报告"):
-            gr.Markdown("### 审查报告预览")
-            report_display = gr.HTML(label="审查报告", value="<p style='color:gray;'>尚无审查结果，请先在「专利审查」页面执行审查。</p>")
-            gr.Markdown("---\n💡 提示：审查完成后可在此查看详细报告，或导出为 HTML 文件。")
+            gr.Markdown("### 📋 历史审查记录")
+            with gr.Row():
+                refresh_history_btn = gr.Button("🔄 刷新列表", variant="secondary", scale=1)
+                task_id_to_delete = gr.Textbox(label="输入任务 ID 删除", placeholder="task_id", scale=2)
+                delete_task_btn = gr.Button("🗑️ 删除", variant="stop", scale=1)
+            history_table = gr.Dataframe(
+                headers=["任务ID", "专利名称", "模型", "创建时间", "完成时间", "状态", "结果摘要"],
+                value=load_history(),
+                label="审查任务列表",
+                interactive=False,
+                wrap=True,
+            )
+            history_msg = gr.Textbox(label="操作结果", interactive=False)
+            gr.Markdown("---")
+            gr.Markdown("### 📖 查看报告")
+            task_id_view = gr.Textbox(label="输入任务 ID 查看", placeholder="粘贴任务 ID")
+            view_task_btn = gr.Button("🔍 查看报告", variant="primary")
+            history_status = gr.Markdown("等待查看...")
+            report_display = gr.HTML(
+                label="审查报告",
+                value="<p style='color:gray;'>请先查看一个报告。</p>",
+            )
 
         # ========== Tab 4: 使用说明 ==========
         with gr.TabItem("📖 使用说明"):
@@ -429,6 +507,19 @@ with gr.Blocks(title="专利审查智能体") as app:
             - 若新颖性不通过，创造性将被跳过（符合审查实践）
             - 审查指南知识库基于《专利审查指南（2023）》全文构建
             """)
+
+    # ========== Tab 3 Events ==========
+    refresh_history_btn.click(fn=lambda: load_history(), outputs=history_table)
+    delete_task_btn.click(
+        fn=delete_task_handler,
+        inputs=task_id_to_delete,
+        outputs=[history_table, history_msg],
+    )
+    view_task_btn.click(
+        fn=view_task,
+        inputs=task_id_view,
+        outputs=[report_display, history_status],
+    )
 
     # Refresh API list on tab change
     app.load(fn=refresh_api_list, outputs=api_table)

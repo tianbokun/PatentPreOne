@@ -12,6 +12,7 @@ config/api_config.json
 # Large data files
 data/guidelines_full.txt
 data/guidelines_chunks/
+data/tasks/
 
 # Logs
 logs/
