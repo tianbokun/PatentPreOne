@@ -317,6 +317,16 @@ def delete_task_handler(task_id: str) -> tuple[list[list], str]:
     return load_history(), f"✅ 已删除: {task_id}"
 
 
+def on_row_select(evt: gr.SelectData):
+    tasks = storage.list_tasks(100)
+    row_idx = evt.index[0]
+    if row_idx < len(tasks):
+        task_id = tasks[row_idx]["task_id"]
+        html, status = view_task(task_id)
+        return html, status, task_id
+    return "<p style='color:red;'>无效选择</p>", "❌ 无效选择", ""
+
+
 # ============================================================
 # Build Gradio Interface
 # ============================================================
@@ -536,6 +546,10 @@ with gr.Blocks(title="专利审查智能体") as app:
         fn=view_task,
         inputs=task_id_view,
         outputs=[report_display, history_status],
+    )
+    history_table.select(
+        fn=on_row_select,
+        outputs=[report_display, history_status, task_id_view],
     )
 
     # Refresh API list on tab change
