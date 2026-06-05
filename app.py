@@ -732,37 +732,7 @@ with gr.Blocks(title="专利审查智能体") as app:
     session_storage = gr.Textbox(visible=False, elem_id="session_storage")
     auto_login_trigger = gr.Textbox(visible=False, elem_id="auto_login_trigger")
 
-    gr.HTML("""
-<script>
-(function() {
-    var saved = localStorage.getItem('patent_session');
-    if (saved) {
-        var tries = 0;
-        var timer = setInterval(function() {
-            var el = document.querySelector('#auto_login_trigger input, #auto_login_trigger textarea');
-            if (el) {
-                clearInterval(timer);
-                var nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-                nativeSetter.call(el, saved);
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-            } else if (++tries > 100) {
-                clearInterval(timer);
-            }
-        }, 100);
-    }
-})();
-var saveObserver = new MutationObserver(function() {
-    var el = document.querySelector('#session_storage input, #session_storage textarea');
-    if (el && el.value) {
-        localStorage.setItem('patent_session', el.value);
-    }
-});
-setTimeout(function() {
-    var el = document.querySelector('#session_storage');
-    if (el) saveObserver.observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ['value'] });
-}, 1000);
-</script>
-""")
+
 
     # ========== Main Content ==========
     with gr.Column(visible=False, elem_id="main_content") as main_content:
@@ -948,6 +918,17 @@ setTimeout(function() {
         fn=lambda state: gr.update(choices=[c.name for c in get_api_manager(state["user_id"]).get_all()]) if state else gr.update(),
         inputs=[user_state],
         outputs=model_selector,
+    ).success(
+        js="""
+() => {
+    var el = document.querySelector('#session_storage input, #session_storage textarea');
+    var token = el ? el.value : '';
+    if (token) localStorage.setItem('patent_session', token);
+    var u_el = document.querySelector('#login_username input, #login_username textarea');
+    var u = u_el ? u_el.value : '';
+    if (u) localStorage.setItem('patent_username', u);
+}
+"""
     )
     register_btn.click(fn=do_register, inputs=[reg_username, reg_password, reg_confirm], outputs=login_msg)
 
@@ -980,6 +961,13 @@ setTimeout(function() {
         fn=_logout_wrapper,
         inputs=[user_state],
         outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_greeting, live_output, user_state],
+    ).success(
+        js="""
+() => {
+    localStorage.removeItem('patent_session');
+    localStorage.removeItem('patent_username');
+}
+"""
     )
 
     # ---- API Management (Tab 1) ----
@@ -1092,6 +1080,27 @@ setTimeout(function() {
     view_task_btn.click(fn=_view_task, inputs=task_id_view, outputs=[report_preview, history_status])
     history_table.select(fn=_on_row_select, inputs=[user_state], outputs=[report_preview, history_status, task_id_view])
 
+    # ---- Auto-login + remember username (page load) ----
+    app.load(js="""
+() => {
+    var u = localStorage.getItem('patent_username');
+    if (u) {
+        var el = document.querySelector('#login_username input, #login_username textarea');
+        if (el) {
+            Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(el, u);
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+        }
+    }
+    var token = localStorage.getItem('patent_session');
+    if (token) {
+        var el = document.querySelector('#auto_login_trigger input, #auto_login_trigger textarea');
+        if (el) {
+            Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(el, token);
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+        }
+    }
+}
+""")
 
 if __name__ == "__main__":
     app.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Soft(), share=False, css=CUSTOM_CSS)
