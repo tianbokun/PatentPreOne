@@ -271,7 +271,7 @@ def set_patent_from_app(app_id: str, user_id: str) -> str:
 
 def get_app_search_choices(user_id: str) -> list[str]:
     apps = app_manager.list_by_user(user_id, limit=50)
-    return [f"{a['app_id'][:8]}... | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'}" for a in apps]
+    return [f"{a['app_id']} | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'}" for a in apps]
 
 
 # ============================================================
@@ -659,14 +659,20 @@ with gr.Blocks(title="专利审查智能体") as app:
             # ========== Tab 3: 专利审查 ==========
             with gr.TabItem("📄 专利审查"):
                 gr.Markdown("### 步骤 1: 选择或上传专利文件")
+                gr.Markdown("从申请库选择：")
                 with gr.Row():
-                    app_search_select = gr.Dropdown(
-                        label="从申请库中选取",
-                        choices=[],
-                        interactive=True,
-                        scale=2,
+                    app_search_input = gr.Textbox(
+                        label="搜索关键词（专利名/申请人）",
+                        placeholder="输入后点击搜索",
+                        scale=3,
                     )
-                    refresh_app_dropdown_btn = gr.Button("🔄 刷新列表", variant="secondary", scale=1)
+                    app_search_dropdown_btn = gr.Button("🔍 搜索", variant="primary", scale=1)
+                app_search_results = gr.Dropdown(
+                    label="搜索结果（点击选择后自动加载）",
+                    choices=["先搜索后再选择"],
+                    value="先搜索后再选择",
+                    interactive=True,
+                )
                 app_load_result = gr.Textbox(label="加载结果", interactive=False)
                 gr.Markdown("---\n或者手动上传：")
                 patent_file = gr.File(
@@ -763,11 +769,12 @@ with gr.Blocks(title="专利审查智能体") as app:
         outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, user_state],
     ).success(
         fn=lambda state: (
-            gr.update(choices=get_app_search_choices(state["user_id"])),
+            gr.update(value="", placeholder="输入后点击搜索"),
+            gr.update(choices=["先搜索后再选择"], value="先搜索后再选择"),
             gr.update(choices=[c.name for c in get_api_manager(state["user_id"]).get_all()]),
-        ) if state else (gr.update(), gr.update()),
+        ) if state else (gr.update(), gr.update(), gr.update()),
         inputs=[user_state],
-        outputs=[app_search_select, model_selector],
+        outputs=[app_search_input, app_search_results, model_selector],
     )
 
     register_btn.click(fn=do_register, inputs=[reg_username, reg_password], outputs=login_msg)
@@ -837,15 +844,21 @@ with gr.Blocks(title="专利审查智能体") as app:
     refresh_app_btn.click(fn=_refresh_apps, inputs=[user_state], outputs=app_table)
 
     # ---- Patent Examination (Tab 3) ----
-    def _refresh_app_dropdown(state):
+    def _search_and_populate(keyword, state):
         uid = _user_id(state)
-        return gr.update(choices=get_app_search_choices(uid))
+        if not uid or not keyword.strip():
+            return gr.update(choices=["先搜索后再选择"], value="先搜索后再选择")
+        results = app_manager.search(uid, keyword.strip(), limit=20)
+        if not results:
+            return gr.update(choices=["无匹配结果"], value="无匹配结果")
+        choices = [f"{a['app_id']} | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'}" for a in results]
+        return gr.update(choices=choices, value=choices[0] if len(choices) == 1 else None)
 
     def _load_app(app_choice, state):
         uid = _user_id(state)
-        if not app_choice:
-            return "请从下拉列表中选择"
-        app_id = app_choice.split("...")[0] if "..." in app_choice else app_choice
+        if not app_choice or app_choice.strip() in ("先搜索后再选择", "无匹配结果", ""):
+            return "请先搜索后再选择"
+        app_id = app_choice.split(" | ")[0].strip()
         return set_patent_from_app(app_id, uid)
 
     def _run_exam(patent_file, model_name, state, progress=gr.Progress()):
@@ -858,8 +871,8 @@ with gr.Blocks(title="专利审查智能体") as app:
         names = [c.name for c in mgr.get_all()]
         return gr.update(choices=names, value=names[0] if names else None)
 
-    refresh_app_dropdown_btn.click(fn=_refresh_app_dropdown, inputs=[user_state], outputs=app_search_select)
-    app_search_select.select(fn=_load_app, inputs=[app_search_select, user_state], outputs=app_load_result)
+    app_search_dropdown_btn.click(fn=_search_and_populate, inputs=[app_search_input, user_state], outputs=app_search_results)
+    app_search_results.select(fn=_load_app, inputs=[app_search_results, user_state], outputs=app_load_result)
     parse_btn.click(fn=parse_patent_file, inputs=patent_file, outputs=parse_result)
     ref_add_btn.click(fn=add_reference_file, inputs=[ref_file, ref_novelty, ref_inventive], outputs=ref_result).then(fn=get_reference_table, outputs=ref_table)
     ref_clear_btn.click(fn=clear_references, outputs=ref_result).then(fn=lambda: [], outputs=ref_table)
