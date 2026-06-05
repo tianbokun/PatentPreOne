@@ -34,21 +34,22 @@ class TaskManager:
                     live_output TEXT DEFAULT ''
                 )
             """)
-            # Migration: add live_output if upgrading from old schema
-            try:
-                conn.execute("ALTER TABLE tasks ADD COLUMN live_output TEXT DEFAULT ''")
-            except sqlite3.OperationalError:
-                pass
+            # Migrations for old schema
+            for col in ("live_output", "user_id"):
+                try:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT DEFAULT ''")
+                except sqlite3.OperationalError:
+                    pass
 
     # ---- CRUD ----
 
-    def create_task(self, patent_name: str, patent_filename: str = "", model_name: str = "") -> str:
+    def create_task(self, patent_name: str, patent_filename: str = "", model_name: str = "", user_id: str = "") -> str:
         task_id = uuid.uuid4().hex[:12]
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
-                "INSERT INTO tasks (task_id, patent_name, patent_filename, model_name, created_at, status) VALUES (?,?,?,?,?,?)",
-                (task_id, patent_name, patent_filename, model_name, now, "running"),
+                "INSERT INTO tasks (task_id, patent_name, patent_filename, model_name, created_at, status, user_id) VALUES (?,?,?,?,?,?,?)",
+                (task_id, patent_name, patent_filename, model_name, now, "running", user_id),
             )
         return task_id
 
@@ -88,6 +89,15 @@ class TaskManager:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_tasks_by_user(self, user_id: str, limit: int = 100) -> list[dict]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE user_id=? ORDER BY created_at DESC LIMIT ?",
+                (user_id, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
