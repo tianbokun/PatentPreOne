@@ -921,18 +921,13 @@ with gr.Blocks(title="专利审查智能体") as app:
         outputs=model_selector,
     ).success(
         fn=lambda: "",
-        js="""
-() => {
-    var el = document.querySelector('#session_storage input');
-    var token = el ? el.value : '';
+        js="""(token, username) => {
     if (token) localStorage.setItem('patent_session', token);
-    var u_el = document.querySelector('#login_username input');
-    var u = u_el ? u_el.value : '';
-    if (u) localStorage.setItem('patent_username', u);
+    if (username) localStorage.setItem('patent_username', username);
     return [];
 }
 """,
-        inputs=[],
+        inputs=[session_storage, login_username],
         outputs=[_js_bridge],
     )
     register_btn.click(fn=do_register, inputs=[reg_username, reg_password, reg_confirm], outputs=login_msg)
@@ -949,13 +944,6 @@ with gr.Blocks(title="专利审查智能体") as app:
     github_btn.click(fn=lambda: _coming_soon("GitHub"), outputs=login_msg)
     wechat_btn.click(fn=lambda: _coming_soon("微信"), outputs=login_msg)
     qq_btn.click(fn=lambda: _coming_soon("QQ"), outputs=login_msg)
-
-    # ---- Auto-login (session persistence) ----
-    auto_login_trigger.change(
-        fn=auto_login_fn,
-        inputs=auto_login_trigger,
-        outputs=[login_section, main_content, user_greeting, api_table, history_table, app_table, patent_app_dropdown, user_state],
-    )
 
     # ---- Logout ----
     def _logout_wrapper(state):
@@ -1089,32 +1077,25 @@ with gr.Blocks(title="专利审查智能体") as app:
     view_task_btn.click(fn=_view_task, inputs=task_id_view, outputs=[report_preview, history_status])
     history_table.select(fn=_on_row_select, inputs=[user_state], outputs=[report_preview, history_status, task_id_view])
 
-    # ---- Auto-login + remember username (page load) ----
+    # ---- Auto-login (page load) ----
     app.load(
-        fn=lambda: "",
-        js="""
-() => {
-    var u = localStorage.getItem('patent_username');
-    if (u) {
-        var el = document.querySelector('#login_username input');
-        if (el) {
-            Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(el, u);
-            el.dispatchEvent(new Event('input', {bubbles: true}));
-        }
-    }
-    var token = localStorage.getItem('patent_session');
-    if (token) {
-        var el = document.querySelector('#auto_login_trigger input');
-        if (el) {
-            Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(el, token);
-            el.dispatchEvent(new Event('input', {bubbles: true}));
-        }
-    }
-    return [];
+        fn=auto_login_fn,
+        inputs=[auto_login_trigger],
+        js="""(x) => {
+    return [localStorage.getItem('patent_session') || ''];
 }
 """,
-        inputs=[],
-        outputs=[_js_bridge],
+        outputs=[login_section, main_content, user_greeting, api_table, history_table, app_table, patent_app_dropdown, user_state],
+    )
+    # ---- Remember username (page load) ----
+    app.load(
+        fn=lambda u: gr.update(value=u),
+        inputs=[login_username],
+        js="""(x) => {
+    return [localStorage.getItem('patent_username') || ''];
+}
+""",
+        outputs=[login_username],
     )
 
 if __name__ == "__main__":
