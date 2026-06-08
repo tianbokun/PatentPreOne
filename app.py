@@ -156,7 +156,7 @@ def do_login(username: str, password: str, remember_me: bool):
         gr.update(value=app_list),
         gr.update(choices=app_choices, value=None),
         user,
-        session_token,
+        {"token": session_token, "username": user["username"]},
     )
 
 
@@ -191,8 +191,8 @@ def do_logout(user_id_state: str):
     )
 
 
-def auto_login_fn(token: str):
-    if not token:
+def auto_login_fn(browser_data):
+    if not browser_data or not browser_data.get("token"):
         return (
             gr.update(visible=True),
             gr.update(visible=False),
@@ -202,7 +202,10 @@ def auto_login_fn(token: str):
             gr.update(value=[]),
             gr.update(choices=[], value=None),
             None,
+            None,
+            gr.update(value=browser_data.get("username", "") if browser_data else ""),
         )
+    token = browser_data["token"]
     user = user_manager.validate_session(token)
     if user is None:
         return (
@@ -214,6 +217,8 @@ def auto_login_fn(token: str):
             gr.update(value=[]),
             gr.update(choices=[], value=None),
             None,
+            None,
+            gr.update(value=browser_data.get("username", "")),
         )
     _USER_CACHE[user["user_id"]] = {**user, "_session_token": token}
     _ensure_api_configs(user["user_id"])
@@ -231,6 +236,8 @@ def auto_login_fn(token: str):
         gr.update(value=app_list),
         gr.update(choices=app_choices, value=None),
         user,
+        browser_data,
+        gr.update(value=browser_data.get("username", "")),
     )
 
 
@@ -728,10 +735,8 @@ with gr.Blocks(title="专利审查智能体") as app:
             wechat_btn = gr.Button("💬 微信", variant="secondary", size="sm")
             qq_btn = gr.Button("🐧 QQ", variant="secondary", size="sm")
 
-    # ---- Session persistence (hidden components) ----
-    session_storage = gr.Textbox(visible=False, elem_id="session_storage")
-    auto_login_trigger = gr.Textbox(visible=False, elem_id="auto_login_trigger")
-    _js_bridge = gr.Textbox(visible=False)
+    # ---- Session persistence (BrowserState) ----
+    browser_session = gr.BrowserState(value=None, key="patent-session")
 
 
 
@@ -914,21 +919,11 @@ with gr.Blocks(title="专利审查智能体") as app:
     login_btn.click(
         fn=do_login,
         inputs=[login_username, login_password, remember_me],
-        outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_state, session_storage],
+        outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_state, browser_session],
     ).success(
         fn=lambda state: gr.update(choices=[c.name for c in get_api_manager(state["user_id"]).get_all()]) if state else gr.update(),
         inputs=[user_state],
         outputs=model_selector,
-    ).success(
-        fn=lambda: "",
-        js="""(token, username) => {
-    if (token) localStorage.setItem('patent_session', token);
-    if (username) localStorage.setItem('patent_username', username);
-    return [];
-}
-""",
-        inputs=[session_storage, login_username],
-        outputs=[_js_bridge],
     )
     register_btn.click(fn=do_register, inputs=[reg_username, reg_password, reg_confirm], outputs=login_msg)
 
@@ -949,22 +944,12 @@ with gr.Blocks(title="专利审查智能体") as app:
     def _logout_wrapper(state):
         result = list(do_logout(state.get("user_id", "") if state else ""))
         result.append(None)  # user_state
+        result.append(None)  # browser_session
         return tuple(result)
     logout_btn.click(
         fn=_logout_wrapper,
         inputs=[user_state],
-        outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_greeting, live_output, user_state],
-    ).success(
-        fn=lambda: "",
-        js="""
-() => {
-    localStorage.removeItem('patent_session');
-    localStorage.removeItem('patent_username');
-    return [];
-}
-""",
-        inputs=[],
-        outputs=[_js_bridge],
+        outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_greeting, live_output, user_state, browser_session],
     )
 
     # ---- API Management (Tab 1) ----
@@ -1080,22 +1065,8 @@ with gr.Blocks(title="专利审查智能体") as app:
     # ---- Auto-login (page load) ----
     app.load(
         fn=auto_login_fn,
-        inputs=[auto_login_trigger],
-        js="""(x) => {
-    return [localStorage.getItem('patent_session') || ''];
-}
-""",
-        outputs=[login_section, main_content, user_greeting, api_table, history_table, app_table, patent_app_dropdown, user_state],
-    )
-    # ---- Remember username (page load) ----
-    app.load(
-        fn=lambda u: gr.update(value=u),
-        inputs=[login_username],
-        js="""(x) => {
-    return [localStorage.getItem('patent_username') || ''];
-}
-""",
-        outputs=[login_username],
+        inputs=[browser_session],
+        outputs=[login_section, main_content, user_greeting, api_table, history_table, app_table, patent_app_dropdown, user_state, browser_session, login_username],
     )
 
 if __name__ == "__main__":
