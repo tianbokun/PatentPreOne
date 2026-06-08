@@ -156,7 +156,7 @@ def do_login(username: str, password: str, remember_me: bool):
         gr.update(value=app_list),
         gr.update(choices=app_choices, value=None),
         user,
-        {"token": session_token, "username": user["username"]},
+        {"is_logged_in": True, "token": session_token, "username": user["username"]},
     )
 
 
@@ -192,7 +192,7 @@ def do_logout(user_id_state: str):
 
 
 def auto_login_fn(browser_data):
-    if not browser_data or not browser_data.get("token"):
+    if not browser_data or not browser_data.get("is_logged_in") or not browser_data.get("token"):
         return (
             gr.update(visible=True),
             gr.update(visible=False),
@@ -736,7 +736,10 @@ with gr.Blocks(title="专利审查智能体") as app:
             qq_btn = gr.Button("🐧 QQ", variant="secondary", size="sm")
 
     # ---- Session persistence (BrowserState) ----
-    browser_session = gr.BrowserState(value=None, key="patent-session")
+    browser_session = gr.BrowserState(
+        default_value={"is_logged_in": False, "username": "", "token": ""},
+        storage_key="patent-session",
+    )
 
 
 
