@@ -14,6 +14,12 @@ data/guidelines_full.txt
 data/guidelines_chunks/
 data/tasks/
 
+# User data & sensitive DB (credentials, API keys, sessions)
+data/app.db
+data/applications/
+data/vector_store/
+data/test_cases/
+
 # Logs
 logs/
 *.log

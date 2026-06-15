@@ -118,6 +118,21 @@ CUSTOM_CSS = """
     overflow: auto;
     min-height: 200px;
 }
+
+/* Remove blue borders from main content area */
+#main_content, #main_content > div, #main_content .block, #main_content .tabitem {
+    border: none !important;
+    box-shadow: none !important;
+    outline: none !important;
+}
+
+/* 隐藏 Gradio 全局 processing 指示器 */
+[class*="progress"],
+[class*="runtime"],
+[class*="processing"],
+.loading {
+    display: none !important;
+}
 """
 
 
@@ -569,7 +584,7 @@ def clear_references() -> str:
 
 async def run_examination(patent_file, model_name, user_id: str, progress=gr.Progress()):
     if session.patent is None:
-        yield "请先上传并解析专利文件", "等待开始...", None, ""
+        yield "请先上传并解析专利文件", "等待开始...", None, None
         return
 
     try:
@@ -636,7 +651,7 @@ async def run_examination(patent_file, model_name, user_id: str, progress=gr.Pro
                 live_lines.append(f"- ⏳ {phase}")
                 now = time.time()
                 if now - last_yield > 0.15 or "审查完成" in phase:
-                    yield f"⏳ 正在审查: {name}", flush_live(), None, ""
+                    yield f"⏳ 正在审查: {name}", flush_live(), None, None
                     last_yield = now
 
             elif item[0] == "token":
@@ -785,12 +800,7 @@ with gr.Blocks(title="专利审查智能体") as app:
 
                 gr.Markdown("---\n### 🏭 系统提供商状态")
                 gr.Markdown("系统内置的 LLM 提供商（通过环境变量配置）：")
-                provider_table = gr.Dataframe(
-                    headers=["提供商", "状态", "模型", "说明"],
-                    value=[],
-                    label="系统提供商",
-                    interactive=False,
-                )
+                provider_table = gr.HTML(value="<p style='color:gray;'>点击下方按钮测试提供商</p>")
                 with gr.Row():
                     refresh_providers_btn = gr.Button("🔄 测试所有提供商", variant="secondary", scale=1)
 
@@ -931,14 +941,24 @@ with gr.Blocks(title="专利审查智能体") as app:
     def _coming_soon(name):
         gr.Info(f"🔜 {name} 登录即将开放，敬请期待")
         return ""
+    def _safe_update_model_selector(state):
+        try:
+            if not state or "user_id" not in state:
+                return gr.update()
+            choices = [c.name for c in get_api_manager(state["user_id"]).get_all()]
+            return gr.update(choices=choices)
+        except Exception:
+            return gr.update()
     login_btn.click(
         fn=do_login,
         inputs=[login_username, login_password, remember_me],
         outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_state, browser_session],
+        show_progress="hidden",
     ).success(
-        fn=lambda state: gr.update(choices=[c.name for c in get_api_manager(state["user_id"]).get_all()]) if state else gr.update(),
+        fn=lambda state: _safe_update_model_selector(state),
         inputs=[user_state],
         outputs=model_selector,
+        show_progress="hidden",
     )
     register_btn.click(fn=do_register, inputs=[reg_username, reg_password, reg_confirm], outputs=login_msg)
 
@@ -998,13 +1018,19 @@ with gr.Blocks(title="专利审查智能体") as app:
         import asyncio
         registry = ProviderRegistry.from_env()
         providers = registry.get_all()
-        rows = []
+        rows_html = ""
         for p in providers:
             ok, msg = asyncio.run(registry.test_provider(p))
-            status = "✅ 可用" if ok else "❌ 不可用"
+            icon = "✅" if ok else "❌"
+            color = "green" if ok else "red"
             model = p.default_model
-            rows.append([p.name, status, model, msg[:60]])
-        return rows
+            rows_html += f"<tr><td>{p.name}</td><td style='color:{color}'>{icon} {msg[:60]}</td><td>{model}</td></tr>"
+        if not rows_html:
+            return "<p style='color:gray;'>未检测到提供商</p>"
+        return f"""<table style="width:100%;border-collapse:collapse;font-size:14px;">
+<tr style="background:#f5f5f5;font-weight:bold;"><td style="padding:6px 8px;border:1px solid #ddd;">提供商</td><td style="padding:6px 8px;border:1px solid #ddd;">状态</td><td style="padding:6px 8px;border:1px solid #ddd;">模型</td></tr>
+{rows_html}
+</table>"""
 
     refresh_providers_btn.click(
         fn=_refresh_providers,
@@ -1058,9 +1084,10 @@ with gr.Blocks(title="专利审查智能体") as app:
         app_id = app_choice.split(" | ")[0].strip()
         return set_patent_from_app(app_id, uid)
 
-    def _run_exam(patent_file, model_name, state, progress=gr.Progress()):
+    async def _run_exam(patent_file, model_name, state, progress=gr.Progress()):
         uid = _user_id(state)
-        return run_examination(patent_file, model_name, uid, progress=progress)
+        async for val in run_examination(patent_file, model_name, uid, progress=progress):
+            yield val
 
     def _refresh_model_selector(state):
         uid = _user_id(state)
@@ -1073,7 +1100,7 @@ with gr.Blocks(title="专利审查智能体") as app:
     parse_btn.click(fn=parse_patent_file, inputs=patent_file, outputs=parse_result)
     ref_add_btn.click(fn=add_reference_file, inputs=[ref_file, ref_novelty, ref_inventive], outputs=ref_result).then(fn=get_reference_table, outputs=ref_table)
     ref_clear_btn.click(fn=clear_references, outputs=ref_result).then(fn=lambda: [], outputs=ref_table)
-    start_btn.click(fn=_run_exam, inputs=[patent_file, model_selector, user_state], outputs=[progress_info, live_output, report_download, report_display])
+    start_btn.click(fn=_run_exam, inputs=[patent_file, model_selector, user_state], outputs=[progress_info, live_output, report_download, report_display], show_progress="hidden")
 
     # ---- Reports (Tab 4) ----
     def _refresh_history(state):
@@ -1101,7 +1128,21 @@ with gr.Blocks(title="专利审查智能体") as app:
         fn=auto_login_fn,
         inputs=[browser_session],
         outputs=[login_section, main_content, user_greeting, api_table, history_table, app_table, patent_app_dropdown, user_state, browser_session, login_username],
+        show_progress="hidden",
     )
 
 if __name__ == "__main__":
-    app.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Soft(), share=False, css=CUSTOM_CSS)
+    app.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Soft(), share=False, css=CUSTOM_CSS,
+        js="""
+function() {
+    setInterval(function() {
+        document.querySelectorAll('[class*="progress"], [class*="runtime"], .loading, [class*="Processing"], [class*="processing"]')
+            .forEach(function(el) { el.style.display = 'none'; });
+        document.querySelectorAll('span, div').forEach(function(el) {
+            if (el.textContent.includes('processing') || el.textContent.match(/\\d+\\.\\d+s/)) {
+                el.style.display = 'none';
+            }
+        });
+    }, 200);
+}
+"""  )
