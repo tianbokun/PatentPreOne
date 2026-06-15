@@ -12,6 +12,7 @@ from src.agents.sufficiency import SufficiencyAgent
 from src.agents.clarity_support import ClaritySupportAgent
 from src.agents.novelty import NoveltyAgent
 from src.agents.inventive_step import InventiveStepAgent
+from src.radar.risk_radar import RiskRadar
 
 
 class PatentExamPipeline:
@@ -88,5 +89,9 @@ class PatentExamPipeline:
                 state.inventive_step.status = "跳过"
                 state.inventive_step.reason = "新颖性不通过，无需评价创造性"
                 break
+
+        # RiskRadar aggregation
+        radar = RiskRadar()
+        state.radar_result = radar.analyze(state).to_dict()
 
         return state

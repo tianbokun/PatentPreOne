@@ -21,6 +21,9 @@ class PipelineState:
     patent: Optional[PatentDocument] = None
     references: list[ReferenceDocument] = field(default_factory=list)
 
+    # 风险雷达结果
+    radar_result: Optional[dict] = None
+
     # 各审查项结果
     protected_subject: ExamResult = field(default_factory=ExamResult)
     utility: ExamResult = field(default_factory=ExamResult)
@@ -43,6 +46,7 @@ class PipelineState:
         return {
             "patent_title": self.patent.title if self.patent else "",
             "patent_filename": self.patent.filename if self.patent else "",
+            "radar": self.radar_result or {},
             "results": [
                 {
                     "name": name,

@@ -63,6 +63,34 @@ def generate_html_report(state: PipelineState) -> str:
         </div>
         """
 
+    radar = results.get("radar", {})
+    pass_prob = radar.get("pass_probability", 0)
+    risk_bd = radar.get("risk_breakdown", {})
+    suggestions = radar.get("suggestions", [])
+
+    radar_html = ""
+    if radar:
+        bar_fill = int(pass_prob * 100)
+        risk_dots = "".join(
+            f'<span class="risk-dot risk-{v}">{k.replace("_risk","")}</span> '
+            for k, v in sorted(risk_bd.items())
+        )
+        suggestion_lines = "".join(f"<li>{s}</li>" for s in suggestions[:5])
+        radar_html = f"""
+        <div class="radar-card">
+            <h2>🎯 风险雷达</h2>
+            <div class="pass-bar">
+                <span class="pass-label">综合通过概率</span>
+                <div class="bar-track">
+                    <div class="bar-fill" style="width:{bar_fill}%;"></div>
+                </div>
+                <span class="pass-value">{bar_fill}%</span>
+            </div>
+            <div class="risk-breakdown">{risk_dots}</div>
+            {"<ul class='suggestions'>" + suggestion_lines + "</ul>" if suggestion_lines else ""}
+        </div>
+        """
+
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -71,8 +99,20 @@ def generate_html_report(state: PipelineState) -> str:
 <style>
     body {{ font-family: -apple-system, 'Microsoft YaHei', sans-serif; max-width: 900px; margin: 0 auto; padding: 20px; background: #f5f5f5; }}
     h1 {{ color: #333; border-bottom: 2px solid #1a73e8; padding-bottom: 10px; }}
+    h2 {{ color: #333; margin: 0 0 12px 0; }}
     .header {{ background: white; border-radius: 8px; padding: 20px; margin-bottom: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }}
     .header p {{ margin: 5px 0; color: #555; }}
+    .radar-card {{ background: white; border-radius: 8px; padding: 20px; margin-bottom: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); border-left: 4px solid #1a73e8; }}
+    .pass-bar {{ display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }}
+    .pass-label {{ font-size: 14px; color: #555; white-space: nowrap; }}
+    .bar-track {{ flex: 1; height: 20px; background: #e0e0e0; border-radius: 10px; overflow: hidden; }}
+    .bar-fill {{ height: 100%; background: linear-gradient(90deg, #f44336, #ff9800, #4caf50); border-radius: 10px; transition: width 0.5s; }}
+    .pass-value {{ font-size: 18px; font-weight: bold; color: #333; white-space: nowrap; }}
+    .risk-breakdown {{ display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }}
+    .risk-dot {{ padding: 4px 10px; border-radius: 12px; font-size: 13px; font-weight: bold; }}
+    .risk-high {{ background: #ffebee; color: #c62828; border: 1px solid #ef9a9a; }}
+    .risk-medium {{ background: #fff3e0; color: #e65100; border: 1px solid #ffcc80; }}
+    .risk-low {{ background: #e8f5e9; color: #2e7d32; border: 1px solid #a5d6a7; }}
     .result-card {{ background: white; border-radius: 8px; padding: 20px; margin-bottom: 15px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }}
     .result-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }}
     .status-badge {{ padding: 4px 12px; border-radius: 12px; font-size: 14px; font-weight: bold; }}
@@ -86,6 +126,7 @@ def generate_html_report(state: PipelineState) -> str:
     ul {{ margin: 5px 0; padding-left: 20px; }}
     li {{ margin: 3px 0; color: #555; }}
     strong {{ color: #222; }}
+    .suggestions {{ margin-top: 8px; padding-top: 8px; border-top: 1px solid #e0e0e0; }}
 </style>
 </head>
 <body>
@@ -95,11 +136,15 @@ def generate_html_report(state: PipelineState) -> str:
         <p><strong>文件:</strong> {results['patent_filename'] or '未知'}</p>
         <p><strong>审查日期:</strong> {__import__('datetime').datetime.now().strftime('%Y-%m-%d %H:%M')}</p>
     </div>
+    {radar_html}
     {rows}
 </body>
 </html>"""
     return html
 
+
+def _risk_label(level: str) -> str:
+    return {"high": "🔴 高", "medium": "🟡 中", "low": "🟢 低"}.get(level, level)
 
 def generate_markdown_report(state: PipelineState) -> str:
     r = state.to_report_dict()
@@ -108,8 +153,30 @@ def generate_markdown_report(state: PipelineState) -> str:
     lines.append(f"**专利名称**: {r['patent_title'] or '未知'}")
     lines.append(f"**文件**: {r['patent_filename'] or '未知'}")
     lines.append(f"**审查日期**: {__import__('datetime').datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
-    lines.append("---\n")
 
+    radar = r.get("radar", {})
+    if radar:
+        prob = int(radar.get("pass_probability", 0) * 100)
+        lines.append("## 🎯 风险雷达\n")
+        lines.append(f"**综合通过概率**: {prob}%\n")
+        risk_bd = radar.get("risk_breakdown", {})
+        if risk_bd:
+            lines.append("| 风险类别 | 等级 |")
+            lines.append("|---------|------|")
+            for k, v in sorted(risk_bd.items()):
+                label = {"inventive_risk": "创造性风险", "support_risk": "支持风险",
+                         "clarity_risk": "清楚性风险", "unity_risk": "单一性风险",
+                         "scope_risk": "范围风险"}.get(k, k)
+                lines.append(f"| {label} | {_risk_label(v)} |")
+            lines.append("")
+        suggestions = radar.get("suggestions", [])
+        if suggestions:
+            lines.append("**建议**:")
+            for s in suggestions[:5]:
+                lines.append(f"- {s}")
+            lines.append("")
+
+    lines.append("---\n")
     for result in r["results"]:
         emoji = STATUS_EMOJI.get(result["status"], "❓")
         lines.append(f"## {emoji} {result['name']}  [{result['status']}]\n")
