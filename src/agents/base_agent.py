@@ -1,11 +1,14 @@
 import json
 import os
+import time
 from typing import Callable, Optional
 
 from src.llm.client import LLMManager
+from src.llm.token_budget import truncate_to_budget, estimate_tokens
 from src.pipeline.state import PipelineState, ExamResult
 from src.parser.patent_parser import PatentDocument, ReferenceDocument
 from src.rag.knowledge_base import KnowledgeBase
+from src.agents.logger import get_agent_logger
 
 PROMPT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "config", "prompts")
 
@@ -19,6 +22,7 @@ class BaseExaminerAgent:
         self.llm = llm_manager
         self.kb = knowledge_base
         self._system_prompt: Optional[str] = None
+        self.logger = get_agent_logger(self.agent_name)
 
     def load_system_prompt(self) -> str:
         if self._system_prompt:
@@ -93,33 +97,49 @@ class BaseExaminerAgent:
             parts.append(f"{header}\n{c.text[:500]}")
         return "\n\n---\n\n".join(parts)
 
-    async def examine(
+    def _build_messages(
         self,
         patent: PatentDocument,
         references: list[ReferenceDocument],
         state: PipelineState,
-        model_name: Optional[str] = None,
-        on_token: Optional[Callable[[str], None]] = None,
-    ) -> ExamResult:
+        force_json: bool = False,
+    ) -> list[dict]:
         system_prompt = self.load_system_prompt()
+
+        if force_json:
+            system_prompt = (
+                "你必须严格输出JSON格式，不要包含任何其他文字。\n" + system_prompt
+            )
+
         user_message = self.build_user_message(patent, references, state)
 
         refs_for_agent = self.get_references_for_agent(references)
         ref_text = ""
         for r in refs_for_agent:
-            ref_text += f"\n--- 对比文件: {r.filename} ---\n{r.raw_text[:3000]}\n"
+            raw = truncate_to_budget(r.raw_text, max_chars=3000)
+            ref_text += f"\n--- 对比文件: {r.filename} ---\n{raw}\n"
 
         context = self.retrieve_guidelines(self.agent_name)
 
-        messages = [
+        truncated_user = truncate_to_budget(user_message)
+        truncated_context = truncate_to_budget(context)
+
+        self.logger.info(
+            "tokens | user=%d context=%d refs=%d",
+            estimate_tokens(truncated_user),
+            estimate_tokens(truncated_context),
+            estimate_tokens(ref_text),
+        )
+
+        return [
             {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": f"""## 审查指南相关条款
-{context}
+{truncated_context}
 
 ## 专利文件
-{user_message}
+{truncated_user}
 
 ## 对比文件
 {ref_text if ref_text else "无"}
@@ -128,18 +148,51 @@ class BaseExaminerAgent:
             },
         ]
 
-        try:
-            response = await self.llm.chat_stream(
-                messages=messages,
-                model_name=model_name,
-                on_token=on_token,
-                temperature=0.2,
-            )
-            return self.parse_response(response)
-        except Exception as e:
-            return ExamResult(
-                article=self.article,
-                status="存疑",
-                reason=f"审查过程出错: {str(e)}",
-                confidence=0.0,
-            )
+    async def examine(
+        self,
+        patent: PatentDocument,
+        references: list[ReferenceDocument],
+        state: PipelineState,
+        model_name: Optional[str] = None,
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> ExamResult:
+        t0 = time.time()
+        messages = self._build_messages(patent, references, state)
+
+        for attempt in range(2):
+            try:
+                response = await self.llm.chat_stream(
+                    messages=messages,
+                    model_name=model_name,
+                    on_token=on_token,
+                    temperature=0.2,
+                )
+                result = self.parse_response(response)
+                elapsed = time.time() - t0
+                self.logger.info(
+                    "attempt=%d status=%s confidence=%.2f elapsed=%.1fs",
+                    attempt + 1, result.status, result.confidence, elapsed,
+                )
+
+                if attempt == 0 and result.status == "存疑" and result.confidence < 0.3:
+                    self.logger.warning("low confidence, retrying with JSON constraint")
+                    messages = self._build_messages(
+                        patent, references, state, force_json=True
+                    )
+                    continue
+
+                return result
+            except Exception as e:
+                elapsed = time.time() - t0
+                self.logger.error("attempt=%d failed: %s (%.1fs)", attempt + 1, e, elapsed)
+                if attempt == 0:
+                    messages = self._build_messages(
+                        patent, references, state, force_json=True
+                    )
+                    continue
+                return ExamResult(
+                    article=self.article,
+                    status="存疑",
+                    reason=f"审查过程出错: {str(e)}",
+                    confidence=0.0,
+                )
