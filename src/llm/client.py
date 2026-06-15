@@ -1,8 +1,14 @@
 import asyncio
-from typing import AsyncIterator, Callable, Optional
+import logging
+from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional
 from openai import AsyncOpenAI, APIError, APITimeoutError
 
 from .config_manager import APIConfig
+
+if TYPE_CHECKING:
+    from .provider_registry import ProviderRegistry
+
+logger = logging.getLogger(__name__)
 
 
 class LLMClient:
@@ -115,9 +121,14 @@ class LLMClient:
 
 
 class LLMManager:
-    def __init__(self, configs: list[APIConfig]):
+    def __init__(
+        self,
+        configs: list[APIConfig],
+        provider_registry: Optional["ProviderRegistry"] = None,
+    ):
         self.configs = configs
         self._client_cache: dict[str, LLMClient] = {}
+        self.provider_registry = provider_registry
 
     def get_client(self, name: Optional[str] = None) -> LLMClient:
         if name:
@@ -153,3 +164,50 @@ class LLMManager:
         if on_token:
             return await client.chat_stream_with_callback(messages, on_token, **kwargs)
         return await client.chat(messages, **kwargs)
+
+    async def chat_with_fallback(
+        self,
+        messages: list[dict],
+        on_token: Optional[Callable[[str], None]] = None,
+        **kwargs,
+    ) -> str:
+        errors: list[str] = []
+
+        # Try user-configured providers first
+        for config in self.configs:
+            if not config.is_active:
+                continue
+            try:
+                client = self.get_client(config.name)
+                logger.info(f"LLM: trying user config '{config.name}'")
+                if on_token:
+                    return await client.chat_stream_with_callback(
+                        messages, on_token, **kwargs
+                    )
+                return await client.chat(messages, **kwargs)
+            except Exception as e:
+                msg = f"{config.name}: {str(e)[:60]}"
+                logger.warning(f"LLM: user config failed - {msg}")
+                errors.append(msg)
+
+        # Fall through system providers from registry
+        if self.provider_registry:
+            sorted_providers = self.provider_registry.get_sorted()
+            for provider in sorted_providers:
+                api_config = self.provider_registry.to_api_config(provider)
+                try:
+                    client = LLMClient(api_config)
+                    logger.info(f"LLM: trying system provider '{provider.name}'")
+                    if on_token:
+                        return await client.chat_stream_with_callback(
+                            messages, on_token, **kwargs
+                        )
+                    return await client.chat(messages, **kwargs)
+                except Exception as e:
+                    msg = f"{provider.name}: {str(e)[:60]}"
+                    logger.warning(f"LLM: system provider failed - {msg}")
+                    errors.append(msg)
+
+        raise RuntimeError(
+            f"所有 API 均不可用:\n" + "\n".join(f"  - {e}" for e in errors)
+        )

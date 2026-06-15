@@ -12,6 +12,7 @@ import gradio as gr
 
 from src.llm.client import LLMManager, LLMClient
 from src.llm.config_manager import APIConfigManager, APIConfig
+from src.llm.provider_registry import ProviderRegistry
 from src.parser.patent_parser import PatentParser, PatentDocument, ReferenceDocument
 from src.rag.knowledge_base import KnowledgeBase
 from src.pipeline.orchestrator import PatentExamPipeline
@@ -782,6 +783,17 @@ with gr.Blocks(title="专利审查智能体") as app:
                     api_delete_btn = gr.Button("🗑️ 删除", variant="stop", scale=1)
                 api_add_msg = gr.Textbox(label="操作结果", interactive=False)
 
+                gr.Markdown("---\n### 🏭 系统提供商状态")
+                gr.Markdown("系统内置的 LLM 提供商（通过环境变量配置）：")
+                provider_table = gr.Dataframe(
+                    headers=["提供商", "状态", "模型", "说明"],
+                    value=[],
+                    label="系统提供商",
+                    interactive=False,
+                )
+                with gr.Row():
+                    refresh_providers_btn = gr.Button("🔄 测试所有提供商", variant="secondary", scale=1)
+
             # ========== Tab 2: 申请管理 ==========
             with gr.TabItem("📁 申请管理"):
                 gr.Markdown("### 创建新申请")
@@ -979,6 +991,25 @@ with gr.Blocks(title="专利审查智能体") as app:
         fn=lambda n, u, k: asyncio.run(test_and_fetch_models(n, u, k)),
         inputs=[api_name, api_url, api_key],
         outputs=[test_result, api_model_dropdown, api_model_dropdown, api_model_fallback],
+    )
+
+    # ---- System Provider Status ----
+    def _refresh_providers():
+        import asyncio
+        registry = ProviderRegistry.from_env()
+        providers = registry.get_all()
+        rows = []
+        for p in providers:
+            ok, msg = asyncio.run(registry.test_provider(p))
+            status = "✅ 可用" if ok else "❌ 不可用"
+            model = p.default_model
+            rows.append([p.name, status, model, msg[:60]])
+        return rows
+
+    refresh_providers_btn.click(
+        fn=_refresh_providers,
+        inputs=[],
+        outputs=provider_table,
     )
 
     # ---- Application Management (Tab 2) ----
