@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Optional
 
+from src.agents.claim_parser import ParsedClaims
 from src.parser.patent_parser import PatentDocument, ReferenceDocument
 
 
@@ -20,6 +21,9 @@ class ExamResult:
 class PipelineState:
     patent: Optional[PatentDocument] = None
     references: list[ReferenceDocument] = field(default_factory=list)
+
+    # 权利要求解析结果
+    parsed_claims: Optional[ParsedClaims] = None
 
     # 风险雷达结果
     radar_result: Optional[dict] = None
@@ -46,6 +50,7 @@ class PipelineState:
         return {
             "patent_title": self.patent.title if self.patent else "",
             "patent_filename": self.patent.filename if self.patent else "",
+            "parsed_claims": self.parsed_claims.to_dict() if self.parsed_claims else {},
             "radar": self.radar_result or {},
             "results": [
                 {

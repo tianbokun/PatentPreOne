@@ -12,6 +12,7 @@ from src.agents.sufficiency import SufficiencyAgent
 from src.agents.clarity_support import ClaritySupportAgent
 from src.agents.novelty import NoveltyAgent
 from src.agents.inventive_step import InventiveStepAgent
+from src.agents.claim_parser import ClaimParserAgent
 from src.radar.risk_radar import RiskRadar
 
 
@@ -35,6 +36,18 @@ class PatentExamPipeline:
     ) -> PipelineState:
         self._cancelled = False
         state = PipelineState(patent=patent, references=references)
+
+        # Parse claims first
+        if self.on_progress:
+            self.on_progress("权利要求解析", 0)
+        if self.on_phase:
+            self.on_phase("权利要求解析", "解析权利要求书")
+        claim_parser = ClaimParserAgent(self.llm)
+        state.parsed_claims = await claim_parser.parse(patent)
+        if self.on_phase:
+            self.on_phase("权利要求解析", "解析完成")
+        if self.on_progress:
+            self.on_progress("权利要求解析", 100)
 
         agents = [
             ("保护客体", ProtectedSubjectAgent(self.llm, self.kb), "protected_subject"),

@@ -91,6 +91,8 @@ class RiskRadar:
 
         breakdown = {}
         for cat, scores in buckets.items():
+            if not scores:
+                continue
             avg = sum(scores) / len(scores)
             if avg >= 0.8:
                 breakdown[cat] = "low"
