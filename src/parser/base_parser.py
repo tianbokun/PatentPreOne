@@ -64,33 +64,58 @@ class BaseParser:
         # Fallback: olefile-based extraction for Word Binary Format
         try:
             import olefile
+            import chardet
             ole = olefile.OleFileIO(filepath)
-            # WordDocument stream holds the main content
             if ole.exists("WordDocument"):
                 data = ole.openstream("WordDocument").read()
-                # Try UTF-16LE decode (common in .doc)
-                try:
-                    text = data.decode("utf-16-le", errors="replace")
-                    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
-                    text = re.sub(r"\s+", " ", text).strip()
-                    if len(text) > 50:
-                        pieces.append(text)
-                except Exception:
-                    pass
+                detected = chardet.detect(data)
+                priority = ["utf-16-le", detected.get("encoding"), "gbk", "gb18030", "utf-8"]
+                seen = set()
+                best_text, best_repl = "", float("inf")
+                for enc in priority:
+                    if not enc or enc in seen:
+                        continue
+                    seen.add(enc)
+                    try:
+                        text = data.decode(enc, errors="replace")
+                        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+                        text = re.sub(r"\s+", " ", text).strip()
+                        repl = text.count("\ufffd")
+                        if repl < best_repl and len(text) > 50:
+                            best_text, best_repl = text, repl
+                    except Exception:
+                        pass
+                if best_text:
+                    pieces.append(best_text)
             ole.close()
             if pieces:
                 return "\n".join(pieces)
         except Exception:
             pass
 
-        # Last resort: scan file for printable ASCII/UTF-8 sequences
+        # Last resort: scan file for printable sequences with encoding detection
+        import chardet
         with open(filepath, "rb") as f:
             raw = f.read()
         printable = re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", b"", raw)
-        text = printable.decode("utf-8", errors="replace")
-        text = re.sub(r"\s+", " ", text).strip()
-        if len(text) > 50:
-            return text
+        detected = chardet.detect(printable)
+        priority = [detected.get("encoding"), "gbk", "gb18030", "utf-8", "latin-1"]
+        seen = set()
+        best_text, best_repl = "", float("inf")
+        for enc in priority:
+            if not enc or enc in seen:
+                continue
+            seen.add(enc)
+            try:
+                text = printable.decode(enc, errors="replace")
+                text = re.sub(r"\s+", " ", text).strip()
+                repl = text.count("\ufffd")
+                if repl < best_repl and len(text) > 50:
+                    best_text, best_repl = text, repl
+            except Exception:
+                pass
+        if best_text:
+            return best_text
 
         raise ValueError(
             f"无法提取 .doc 文件内容: {os.path.basename(filepath)}。"

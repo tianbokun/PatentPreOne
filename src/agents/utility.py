@@ -6,6 +6,7 @@ from src.parser.patent_parser import PatentDocument, ReferenceDocument
 class UtilityAgent(BaseExaminerAgent):
     agent_name = "实用性"
     article = "专利法第22条第4款"
+    examination_scope = "说明书、权利要求书"
     prompt_file = "02_utility.txt"
 
     def build_user_message(
@@ -14,15 +15,16 @@ class UtilityAgent(BaseExaminerAgent):
         references: list[ReferenceDocument],
         state: PipelineState,
     ) -> str:
+        compressed = state.compressed_description or patent.description_full
         return f"""请审查以下专利申请是否具备实用性。
 
 发明名称: {patent.title}
 
-说明书全文:
-{patent.description_full[:4000]}
+说明书全文（压缩版）:
+{compressed}
 
 权利要求书:
-{patent.claims[:2000]}
+{patent.claims}
 
 请重点判断：
 1. 是否能够在产业上制造或使用？

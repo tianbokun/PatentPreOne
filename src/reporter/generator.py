@@ -45,6 +45,8 @@ def generate_html_report(state: PipelineState) -> str:
 
         confidence_bar = int(r["confidence"] * 100)
 
+        scope_html = f'<p><strong>审查范围:</strong> {r["examination_scope"]}</p>' if r.get("examination_scope") else ""
+
         rows += f"""
         <div class="result-card status-{r['status']}">
             <div class="result-header">
@@ -55,6 +57,7 @@ def generate_html_report(state: PipelineState) -> str:
             </div>
             <h3>{emoji} {r['name']}</h3>
             <p><strong>法条:</strong> {r['article']}</p>
+            {scope_html}
             <p><strong>理由:</strong> {r['reason']}</p>
             <p><strong>依据:</strong> {r['cited_section']}</p>
             {example}
@@ -181,6 +184,8 @@ def generate_markdown_report(state: PipelineState) -> str:
         emoji = STATUS_EMOJI.get(result["status"], "❓")
         lines.append(f"## {emoji} {result['name']}  [{result['status']}]\n")
         lines.append(f"- **法条**: {result['article']}")
+        if result.get("examination_scope"):
+            lines.append(f"- **审查范围**: {result['examination_scope']}")
         lines.append(f"- **理由**: {result['reason']}")
         lines.append(f"- **依据**: {result['cited_section']}")
         if result["cited_example"]:

@@ -15,6 +15,7 @@ class ExamResult:
     suggestions: list[str] = field(default_factory=list)
     confidence: float = 0.0
     reference_used: list[str] = field(default_factory=list)
+    examination_scope: str = ""  # 审查范围（固定值）
 
 
 @dataclass
@@ -27,6 +28,9 @@ class PipelineState:
 
     # 风险雷达结果
     radar_result: Optional[dict] = None
+
+    # 压缩后的说明书全文（分段摘要生成）
+    compressed_description: str = ""
 
     # 各审查项结果
     protected_subject: ExamResult = field(default_factory=ExamResult)
@@ -63,6 +67,7 @@ class PipelineState:
                     "suggestions": r.suggestions,
                     "confidence": r.confidence,
                     "reference_used": r.reference_used,
+                    "examination_scope": r.examination_scope,
                 }
                 for name, r in self.all_results()
             ],

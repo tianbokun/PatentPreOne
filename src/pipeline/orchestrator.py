@@ -14,6 +14,7 @@ from src.agents.novelty import NoveltyAgent
 from src.agents.inventive_step import InventiveStepAgent
 from src.agents.claim_parser import ClaimParserAgent
 from src.radar.risk_radar import RiskRadar
+from src.llm.text_compressor import PatentTextCompressor
 
 
 class PatentExamPipeline:
@@ -48,6 +49,20 @@ class PatentExamPipeline:
             self.on_phase("权利要求解析", "解析完成")
         if self.on_progress:
             self.on_progress("权利要求解析", 100)
+
+        # Compress long description via chunked summarization
+        if self.on_phase:
+            self.on_phase("权利要求解析", "压缩说明书文本")
+        try:
+            compressor = PatentTextCompressor(self.llm)
+            state.compressed_description = await compressor.compress(
+                patent.description_full or "",
+                model_name=model_name,
+            )
+        except Exception as e:
+            state.compressed_description = patent.description_full or ""
+            import logging
+            logging.getLogger(__name__).warning(f"Description compression failed, using full text: {e}")
 
         agents = [
             ("保护客体", ProtectedSubjectAgent(self.llm, self.kb), "protected_subject"),

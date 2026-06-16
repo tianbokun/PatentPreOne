@@ -6,6 +6,7 @@ from src.parser.patent_parser import PatentDocument, ReferenceDocument
 class SufficiencyAgent(BaseExaminerAgent):
     agent_name = "充分公开"
     article = "专利法第26条第3款"
+    examination_scope = "说明书"
     prompt_file = "03_sufficiency.txt"
 
     def build_user_message(
@@ -14,12 +15,13 @@ class SufficiencyAgent(BaseExaminerAgent):
         references: list[ReferenceDocument],
         state: PipelineState,
     ) -> str:
+        compressed = state.compressed_description or patent.description_full
         return f"""请审查以下专利申请的说明书是否满足充分公开的要求。
 
 发明名称: {patent.title}
 
-说明书全文:
-{patent.description_full[:5000]}
+说明书全文（压缩版）:
+{compressed}
 
 请重点判断：
 1. 说明书是否清楚（主题明确、表述准确）？

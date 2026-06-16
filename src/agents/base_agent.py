@@ -16,6 +16,7 @@ PROMPT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "config", "prom
 class BaseExaminerAgent:
     agent_name: str = ""
     article: str = ""
+    examination_scope: str = ""
     prompt_file: str = ""
 
     def __init__(self, llm_manager: LLMManager, knowledge_base: KnowledgeBase):
@@ -64,6 +65,7 @@ class BaseExaminerAgent:
                 suggestions=data.get("suggestions", []),
                 confidence=data.get("confidence", 0.5),
                 reference_used=data.get("reference_used", []),
+                examination_scope=self.examination_scope,
             )
         except (json.JSONDecodeError, Exception):
             status = "存疑"
@@ -76,12 +78,26 @@ class BaseExaminerAgent:
                 status=status,
                 reason=response[:500],
                 confidence=0.3,
+                examination_scope=self.examination_scope,
             )
 
     def get_references_for_agent(
         self, references: list[ReferenceDocument]
     ) -> list[ReferenceDocument]:
         return references
+
+    def _build_previous_summary(self, state: PipelineState) -> str:
+        if not state:
+            return ""
+        parts = []
+        for name, result in state.all_results():
+            if result.status != "待审查" and result.status != "跳过":
+                parts.append(f"- **{name}**: {result.status}")
+                if result.reason:
+                    parts.append(f"  - 理由摘要: {result.reason[:150]}")
+        if not parts:
+            return ""
+        return "\n".join(parts) + "\n"
 
     def retrieve_guidelines(self, query: str) -> str:
         chunks = self.kb.search(query, top_k=5)
@@ -123,6 +139,11 @@ class BaseExaminerAgent:
 
         truncated_user = truncate_to_budget(user_message)
         truncated_context = truncate_to_budget(context)
+
+        # 追加前序审查结果摘要（避免矛盾结论）
+        previous_results = self._build_previous_summary(state)
+        if previous_results:
+            truncated_user += f"\n\n## 前序审查结果\n{previous_results}"
 
         self.logger.info(
             "tokens | user=%d context=%d refs=%d",

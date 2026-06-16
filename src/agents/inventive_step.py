@@ -7,6 +7,7 @@ from src.parser.patent_parser import PatentDocument, ReferenceDocument
 class InventiveStepAgent(BaseExaminerAgent):
     agent_name = "创造性"
     article = "专利法第22条第3款"
+    examination_scope = "权利要求书（结合说明书）"
     prompt_file = "06_inventive_step.txt"
 
     def get_references_for_agent(
@@ -25,10 +26,10 @@ class InventiveStepAgent(BaseExaminerAgent):
 发明名称: {patent.title}
 
 权利要求书:
-{patent.claims[:5000]}
+{patent.claims}
 
 说明书（含技术问题、有益效果）:
-{patent.description[:3000]}
+{patent.description}
 
 对比文件已提供。请严格按照三步法进行分析。
 

@@ -7,6 +7,7 @@ from src.parser.patent_parser import PatentDocument, ReferenceDocument
 class NoveltyAgent(BaseExaminerAgent):
     agent_name = "新颖性"
     article = "专利法第22条第2款"
+    examination_scope = "权利要求书"
     prompt_file = "05_novelty.txt"
 
     def get_references_for_agent(
@@ -25,7 +26,7 @@ class NoveltyAgent(BaseExaminerAgent):
 发明名称: {patent.title}
 
 权利要求书:
-{patent.claims[:5000]}
+{patent.claims}
 
 对比文件已提供。请严格按照单独对比原则，将权利要求与每份对比文件逐一比较。
 

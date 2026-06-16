@@ -46,6 +46,18 @@ storage = TaskManager()
 user_manager = UserManager(DB_PATH)
 app_manager = AppManager(DB_PATH, APPS_DIR)
 
+# Mark orphaned running tasks as failed (server restart)
+try:
+    import sqlite3
+    with sqlite3.connect(storage.db_path) as conn:
+        rows = conn.execute("SELECT task_id FROM tasks WHERE status='running'").fetchall()
+        for (task_id,) in rows:
+            storage.fail_task(task_id, "❌ 服务器重启导致审查中断")
+        if rows:
+            print(f"Startup: marked {len(rows)} orphaned running task(s) as failed")
+except Exception as e:
+    print(f"Startup task cleanup error: {e}")
+
 _USER_CACHE: dict[str, dict] = {}  # user_id -> {user_id, username}
 
 
@@ -63,6 +75,26 @@ def _ensure_api_configs(user_id: str):
                 mgr.add(c)
             except ValueError:
                 pass
+
+
+# ============================================================
+# Step Timeline Helper
+
+ALL_STEPS = ["权利要求解析", "保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
+
+def render_step_timeline(current: str, completed: set) -> str:
+    nodes = ""
+    for i, step in enumerate(ALL_STEPS):
+        if step in completed:
+            cls, icon = "completed", "✓"
+        elif step == current:
+            cls, icon = "active", "●"
+        else:
+            cls, icon = "pending", "○"
+        nodes += f"""<div class="tl-node {cls}"><div class="tl-circle">{icon}</div><div class="tl-label">{step}</div></div>"""
+        if i < len(ALL_STEPS) - 1:
+            nodes += """<div class="tl-connector"></div>"""
+    return f"""<div class="tl-wrap">{nodes}</div>"""
 
 
 # ============================================================
@@ -132,6 +164,50 @@ CUSTOM_CSS = """
 [class*="processing"],
 .loading {
     display: none !important;
+}
+
+/* 步骤进度轴 */
+.tl-wrap {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 8px; margin: 8px 0;
+    background: #f8f9fa; border-radius: 8px;
+    border: 1px solid #e9ecef; overflow-x: auto;
+}
+.tl-node {
+    display: flex; flex-direction: column; align-items: center;
+    min-width: 70px; flex-shrink: 0;
+}
+.tl-circle {
+    width: 32px; height: 32px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 14px; font-weight: bold; margin-bottom: 4px;
+    transition: all 0.3s ease;
+}
+.tl-node.completed .tl-circle {
+    background: #28a745; color: white; box-shadow: 0 0 0 2px #28a74540;
+}
+.tl-node.active .tl-circle {
+    background: #1a73e8; color: white;
+    box-shadow: 0 0 0 4px #1a73e840;
+    animation: tl-pulse 1.5s ease-in-out infinite;
+}
+.tl-node.pending .tl-circle {
+    background: #e9ecef; color: #adb5bd;
+}
+.tl-label {
+    font-size: 11px; color: #495057; text-align: center;
+    white-space: nowrap; line-height: 1.2;
+}
+.tl-node.completed .tl-label { color: #28a745; font-weight: 600; }
+.tl-node.active .tl-label { color: #1a73e8; font-weight: 600; }
+.tl-connector {
+    height: 2px; flex: 1; min-width: 12px;
+    background: #dee2e6; margin: 0 2px; align-self: flex-start; margin-top: 15px;
+}
+.tl-node.completed + .tl-connector { background: #28a745; }
+@keyframes tl-pulse {
+    0%, 100% { box-shadow: 0 0 0 4px #1a73e840; }
+    50% { box-shadow: 0 0 0 8px #1a73e820; }
 }
 """
 
@@ -593,9 +669,139 @@ def clear_references() -> str:
     return "✅ 已清空所有对比文件"
 
 
+async def _run_exam_core(patent, references, model_name, user_id, task_id, progress=gr.Progress()):
+    mgr = get_api_manager(user_id)
+    llm_manager = LLMManager(mgr.get_active())
+    pipeline = PatentExamPipeline(llm_manager, knowledge_base)
+
+    names = ["保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
+    event_queue: asyncio.Queue = asyncio.Queue()
+
+    def on_progress(name, percent):
+        idx = names.index(name) if name in names else 0
+        progress((idx + 1) / len(names), desc=f"正在审查: {name}")
+
+    def on_phase(name, phase):
+        event_queue.put_nowait(("phase", name, phase))
+
+    def on_token(name, token):
+        event_queue.put_nowait(("token", name, token))
+
+    pipeline.on_progress = on_progress
+    pipeline.on_phase = on_phase
+    pipeline.on_token = on_token
+
+    live_lines = []
+    token_buffer = ""
+    current_name = ""
+    completed_steps = set()
+    last_yield = 0.0
+
+    def flush_live() -> str:
+        return "\n".join(live_lines[-40:])
+
+    def _tl():
+        return render_step_timeline(current_name, completed_steps)
+
+    async def run_pipeline():
+        try:
+            state = await pipeline.run(
+                patent=patent,
+                references=references,
+                model_name=model_name if model_name and model_name != "默认" else None,
+            )
+            await event_queue.put(("done", state))
+        except Exception as e:
+            tb = traceback.format_exc()
+            await event_queue.put(("error", f"{str(e)}\n\n```\n{tb}\n```"))
+
+    pipeline_task = asyncio.create_task(run_pipeline())
+
+    while True:
+        item = await event_queue.get()
+
+        if item[0] == "phase":
+            _, name, phase = item
+            if name != current_name:
+                if current_name:
+                    completed_steps.add(current_name)
+                current_name = name
+                live_lines.append(f"---\n## 🔍 审查: {name}")
+            live_lines.append(f"- ⏳ {phase}")
+            now = time.time()
+            if "审查完成" in phase:
+                completed_steps.add(name)
+            if now - last_yield > 0.15 or "审查完成" in phase:
+                yield f"⏳ 正在审查: {name}", flush_live(), None, None, _tl()
+                last_yield = now
+
+        elif item[0] == "token":
+            _, name, token = item
+            token_buffer += token
+            if current_name != name:
+                if current_name:
+                    completed_steps.add(current_name)
+                current_name = name
+                live_lines.append(f"---\n## 🔍 审查: {name}")
+            now = time.time()
+            if (now - last_yield > 0.3) or ("\n" in token):
+                display = token_buffer.replace("\n", "\n  ")
+                live_lines.append(f"📝 `{display}`")
+                token_buffer = ""
+                yield f"⏳ LLM 响应中... ({name})", flush_live(), None, None, _tl()
+                last_yield = now
+
+        elif item[0] == "done":
+            _, state = item
+            if current_name:
+                completed_steps.add(current_name)
+            if token_buffer.strip():
+                live_lines.append(f"📝 `{token_buffer}`")
+            token_buffer = ""
+            full_log = "\n".join(live_lines[-200:])
+            storage.update_live_output(task_id, full_log)
+
+            try:
+                html_report = generate_html_report(state)
+                md_report = generate_markdown_report(state)
+                report_path = os.path.join(tempfile.gettempdir(), "patent_exam_report.html")
+                with open(report_path, "w", encoding="utf-8") as f:
+                    f.write(html_report)
+                results_dict = state.to_report_dict()
+                results_list = [
+                    {
+                        "name": r["name"],
+                        "status": r["status"],
+                        "passed": r["status"] == "合规",
+                        "summary": f"{r['status']}: {r['reason'][:100]}" if r["reason"] else r["status"],
+                    }
+                    for r in results_dict["results"]
+                ]
+                storage.complete_task(task_id, results_list, html_report, md_report)
+                yield "✅ 审查完成!", flush_live(), report_path, html_report, _tl()
+            except Exception as e:
+                tb = traceback.format_exc()
+                storage.fail_task(task_id, f"{str(e)}\n{tb}")
+                yield f"❌ 报告生成失败: {str(e)}", flush_live(), None, None, _tl()
+            break
+
+        elif item[0] == "error":
+            _, msg = item
+            if current_name:
+                completed_steps.add(current_name)
+            if token_buffer.strip():
+                live_lines.append(f"📝 `{token_buffer}`")
+            live_lines.append(f"❌ **错误**: {msg}")
+            full_log = "\n".join(live_lines[-200:])
+            storage.update_live_output(task_id, full_log)
+            storage.fail_task(task_id, msg)
+            yield f"❌ 审查失败: {msg}", flush_live(), None, None, _tl()
+            break
+
+
 async def run_examination(patent_file, model_name, user_id: str, progress=gr.Progress()):
     if session.patent is None:
-        yield "请先上传并解析专利文件", "等待开始...", None, None
+        yield "请先上传并解析专利文件", "等待开始...", None, None, render_step_timeline("", set())
         return
 
     try:
@@ -614,126 +820,13 @@ async def run_examination(patent_file, model_name, user_id: str, progress=gr.Pro
             references_json=refs_json,
         )
 
-        mgr = get_api_manager(user_id)
-        llm_manager = LLMManager(mgr.get_active())
-        pipeline = PatentExamPipeline(llm_manager, knowledge_base)
-        session.pipeline = pipeline
-
-        names = ["保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
-        event_queue: asyncio.Queue = asyncio.Queue()
-
-        def on_progress(name, percent):
-            idx = names.index(name) if name in names else 0
-            progress((idx + 1) / len(names), desc=f"正在审查: {name}")
-
-        def on_phase(name, phase):
-            event_queue.put_nowait(("phase", name, phase))
-
-        def on_token(name, token):
-            event_queue.put_nowait(("token", name, token))
-
-        pipeline.on_progress = on_progress
-        pipeline.on_phase = on_phase
-        pipeline.on_token = on_token
-
-        live_lines = []
-        token_buffer = ""
-        current_name = ""
-        last_yield = 0.0
-
-        def flush_live() -> str:
-            return "\n".join(live_lines[-40:])
-
-        async def run_pipeline():
-            try:
-                state = await pipeline.run(
-                    patent=session.patent,
-                    references=session.references,
-                    model_name=model_name if model_name and model_name != "默认" else None,
-                )
-                session.state = state
-                await event_queue.put(("done", state))
-            except Exception as e:
-                tb = traceback.format_exc()
-                await event_queue.put(("error", f"{str(e)}\n\n```\n{tb}\n```"))
-
-        pipeline_task = asyncio.create_task(run_pipeline())
-
-        while True:
-            item = await event_queue.get()
-
-            if item[0] == "phase":
-                _, name, phase = item
-                if name != current_name:
-                    current_name = name
-                    live_lines.append(f"---\n## 🔍 审查: {name}")
-                live_lines.append(f"- ⏳ {phase}")
-                now = time.time()
-                if now - last_yield > 0.15 or "审查完成" in phase:
-                    yield f"⏳ 正在审查: {name}", flush_live(), None, None
-                    last_yield = now
-
-            elif item[0] == "token":
-                _, name, token = item
-                token_buffer += token
-                if current_name != name:
-                    current_name = name
-                    live_lines.append(f"---\n## 🔍 审查: {name}")
-                now = time.time()
-                if (now - last_yield > 0.3) or ("\n" in token):
-                    display = token_buffer.replace("\n", "\n  ")
-                    live_lines.append(f"📝 `{display}`")
-                    token_buffer = ""
-                    yield f"⏳ LLM 响应中... ({name})", flush_live(), None, ""
-                    last_yield = now
-
-            elif item[0] == "done":
-                _, state = item
-                if token_buffer.strip():
-                    live_lines.append(f"📝 `{token_buffer}`")
-                token_buffer = ""
-                full_log = "\n".join(live_lines[-200:])
-                storage.update_live_output(task_id, full_log)
-
-                try:
-                    html_report = generate_html_report(state)
-                    md_report = generate_markdown_report(state)
-                    report_path = os.path.join(tempfile.gettempdir(), "patent_exam_report.html")
-                    with open(report_path, "w", encoding="utf-8") as f:
-                        f.write(html_report)
-                    results_dict = state.to_report_dict()
-                    results_list = [
-                        {
-                            "name": r["name"],
-                            "status": r["status"],
-                            "passed": r["status"] == "合规",
-                            "summary": f"{r['status']}: {r['reason'][:100]}" if r["reason"] else r["status"],
-                        }
-                        for r in results_dict["results"]
-                    ]
-                    storage.complete_task(task_id, results_list, html_report, md_report)
-                    yield "✅ 审查完成!", flush_live(), report_path, html_report
-                except Exception as e:
-                    tb = traceback.format_exc()
-                    storage.fail_task(task_id, f"{str(e)}\n{tb}")
-                    yield f"❌ 报告生成失败: {str(e)}", flush_live(), None, ""
-                break
-
-            elif item[0] == "error":
-                _, msg = item
-                if token_buffer.strip():
-                    live_lines.append(f"📝 `{token_buffer}`")
-                live_lines.append(f"❌ **错误**: {msg}")
-                full_log = "\n".join(live_lines[-200:])
-                storage.update_live_output(task_id, full_log)
-                storage.fail_task(task_id, msg)
-                yield f"❌ 审查失败: {msg}", flush_live(), None, ""
-                break
+        async for val in _run_exam_core(session.patent, session.references, model_name, user_id, task_id, progress):
+            yield val
 
     except Exception as e:
         tb = traceback.format_exc()
         err_msg = f"❌ 启动失败: {str(e)}\n\n```\n{tb}\n```"
-        yield err_msg, err_msg, None, ""
+        yield err_msg, err_msg, None, None, render_step_timeline("", set())
 
 
 # ============================================================
@@ -741,12 +834,12 @@ async def run_examination(patent_file, model_name, user_id: str, progress=gr.Pro
 # ============================================================
 async def retry_task_fn(task_id: str, model_name: str, user_id: str, progress=gr.Progress()):
     if not task_id or not model_name:
-        yield "请选择任务和模型", ""
+        yield "请选择任务和模型", "", None, None, render_step_timeline("", set())
         return
 
     task = storage.get_task(task_id)
     if task is None:
-        yield "❌ 任务不存在", ""
+        yield "❌ 任务不存在", "", None, None, render_step_timeline("", set())
         return
 
     # Find patent file path
@@ -758,17 +851,17 @@ async def retry_task_fn(task_id: str, model_name: str, user_id: str, progress=gr
             filepath = app.get("patent_file_path", "") or ""
 
     if not filepath or not os.path.isfile(filepath):
-        yield "❌ 无法找到原始专利文件。请前往「专利审查」标签页手动上传后重新审查。", ""
+        yield "❌ 无法找到原始专利文件。请前往「专利审查」标签页手动上传后重新审查。", "", None, None, render_step_timeline("", set())
         return
 
     if task["user_id"] != user_id:
-        yield "❌ 无权操作此任务", ""
+        yield "❌ 无权操作此任务", "", None, None, render_step_timeline("", set())
         return
 
     try:
         patent = PatentParser.parse(filepath)
     except Exception as e:
-        yield f"❌ 专利文件重新解析失败: {str(e)}", ""
+        yield f"❌ 专利文件重新解析失败: {str(e)}", "", None, None, render_step_timeline("", set())
         return
 
     # Load saved references
@@ -792,126 +885,12 @@ async def retry_task_fn(task_id: str, model_name: str, user_id: str, progress=gr
             app_id=app_id,
         )
 
-        mgr = get_api_manager(user_id)
-        llm_manager = LLMManager(mgr.get_active())
-        pipeline = PatentExamPipeline(llm_manager, knowledge_base)
-
-        names = ["保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
-        event_queue: asyncio.Queue = asyncio.Queue()
-
-        def on_progress(name, percent):
-            idx = names.index(name) if name in names else 0
-            progress((idx + 1) / len(names), desc=f"正在审查: {name}")
-
-        def on_phase(name, phase):
-            event_queue.put_nowait(("phase", name, phase))
-
-        def on_token(name, token):
-            event_queue.put_nowait(("token", name, token))
-
-        pipeline.on_progress = on_progress
-        pipeline.on_phase = on_phase
-        pipeline.on_token = on_token
-
-        live_lines = []
-        token_buffer = ""
-        current_name = ""
-        last_yield = 0.0
-        progress_msg = ""
-
-        def flush_live():
-            return "\n".join(live_lines[-40:])
-
-        async def run_pipeline():
-            try:
-                state = await pipeline.run(
-                    patent=patent,
-                    references=references,
-                    model_name=model_name if model_name and model_name != "默认" else None,
-                )
-                await event_queue.put(("done", state))
-            except Exception as e:
-                tb = traceback.format_exc()
-                await event_queue.put(("error", f"{str(e)}\n\n```\n{tb}\n```"))
-
-        pipeline_task = asyncio.create_task(run_pipeline())
-
-        while True:
-            item = await event_queue.get()
-
-            if item[0] == "phase":
-                _, name, phase = item
-                if name != current_name:
-                    current_name = name
-                    live_lines.append(f"---\n## 🔍 审查: {name}")
-                live_lines.append(f"- ⏳ {phase}")
-                progress_msg = f"⏳ 正在审查: {name}"
-                now = time.time()
-                if now - last_yield > 0.15 or "审查完成" in phase:
-                    yield progress_msg, flush_live()
-                    last_yield = now
-
-            elif item[0] == "token":
-                _, name, token = item
-                token_buffer += token
-                if current_name != name:
-                    current_name = name
-                    live_lines.append(f"---\n## 🔍 审查: {name}")
-                now = time.time()
-                if (now - last_yield > 0.3) or ("\n" in token):
-                    display = token_buffer.replace("\n", "\n  ")
-                    live_lines.append(f"📝 `{display}`")
-                    token_buffer = ""
-                    progress_msg = f"⏳ LLM 响应中... ({name})"
-                    yield progress_msg, flush_live()
-                    last_yield = now
-
-            elif item[0] == "done":
-                _, state = item
-                if token_buffer.strip():
-                    live_lines.append(f"📝 `{token_buffer}`")
-                token_buffer = ""
-                full_log = "\n".join(live_lines[-200:])
-                storage.update_live_output(new_task_id, full_log)
-
-                try:
-                    html_report = generate_html_report(state)
-                    md_report = generate_markdown_report(state)
-                    report_path = os.path.join(tempfile.gettempdir(), "patent_exam_retry_report.html")
-                    with open(report_path, "w", encoding="utf-8") as f:
-                        f.write(html_report)
-                    results_dict = state.to_report_dict()
-                    results_list = [
-                        {
-                            "name": r["name"],
-                            "status": r["status"],
-                            "passed": r["status"] == "合规",
-                            "summary": f"{r['status']}: {r['reason'][:100]}" if r["reason"] else r["status"],
-                        }
-                        for r in results_dict["results"]
-                    ]
-                    storage.complete_task(new_task_id, results_list, html_report, md_report)
-                    yield "✅ 重新审查完成!", html_report
-                except Exception as e:
-                    tb = traceback.format_exc()
-                    storage.fail_task(new_task_id, f"{str(e)}\n{tb}")
-                    yield f"❌ 报告生成失败: {str(e)}", ""
-                break
-
-            elif item[0] == "error":
-                _, msg = item
-                if token_buffer.strip():
-                    live_lines.append(f"📝 `{token_buffer}`")
-                live_lines.append(f"❌ **错误**: {msg}")
-                full_log = "\n".join(live_lines[-200:])
-                storage.update_live_output(new_task_id, full_log)
-                storage.fail_task(new_task_id, msg)
-                yield f"❌ 审查失败: {msg}", ""
-                break
+        async for val in _run_exam_core(patent, references, model_name, user_id, new_task_id, progress):
+            yield val
 
     except Exception as e:
         tb = traceback.format_exc()
-        yield f"❌ 启动失败: {str(e)}\n\n```\n{tb}\n```", ""
+        yield f"❌ 启动失败: {str(e)}\n\n```\n{tb}\n```", "", None, None, render_step_timeline("", set())
 
 
 # ============================================================
@@ -1078,6 +1057,7 @@ with gr.Blocks(title="专利审查智能体") as app:
 
                 gr.Markdown("**审查状态**：当前审查进度和阶段信息")
                 progress_info = gr.Markdown("等待开始...")
+                step_timeline = gr.HTML(value=render_step_timeline("", set()))
                 gr.Markdown("---")
                 gr.Markdown("**审查实况**：LLM 推理过程的实时输出（可拖拽右下角调整大小）")
                 live_output = gr.Markdown("等待开始...", height=600, elem_id="live_output")
@@ -1115,7 +1095,10 @@ with gr.Blocks(title="专利审查智能体") as app:
                     retry_model_dropdown = gr.Dropdown(label="选择模型", choices=[], scale=2)
                 with gr.Row():
                     retry_btn = gr.Button("🔄 重新审查", variant="primary", scale=1)
-                retry_msg = gr.Textbox(label="审查进度", interactive=False)
+                retry_msg = gr.Markdown("等待开始...")
+                retry_step_timeline = gr.HTML(value=render_step_timeline("", set()))
+                retry_live_output = gr.Markdown("等待开始...", height=400, elem_id="live_output")
+                retry_report_download = gr.File(label="下载 HTML 报告", visible=False)
 
             # ========== Tab 5: 使用说明 ==========
             with gr.TabItem("📖 使用说明"):
@@ -1365,7 +1348,7 @@ with gr.Blocks(title="专利审查智能体") as app:
     parse_btn.click(fn=parse_patent_file, inputs=patent_file, outputs=parse_result)
     ref_add_btn.click(fn=add_reference_file, inputs=[ref_file, ref_novelty, ref_inventive], outputs=ref_result).then(fn=get_reference_table, outputs=ref_table)
     ref_clear_btn.click(fn=clear_references, outputs=ref_result).then(fn=lambda: [], outputs=ref_table)
-    start_btn.click(fn=_run_exam, inputs=[patent_file, model_selector, user_state], outputs=[progress_info, live_output, report_download, report_display], show_progress="hidden")
+    start_btn.click(fn=_run_exam, inputs=[patent_file, model_selector, user_state], outputs=[progress_info, live_output, report_download, report_display, step_timeline], show_progress="hidden")
 
     # ---- Reports (Tab 4) ----
     def _refresh_history(state):
@@ -1397,11 +1380,10 @@ with gr.Blocks(title="专利审查智能体") as app:
             if not model_name:
                 yield gr.update(), gr.update(), "", task_id, gr.update(), "❌ 没有可用模型"
                 return
-            async for msg, html in retry_task_fn(task_id, model_name, uid):
-                yield html if html else gr.update(), gr.update(), "", task_id, model_name, msg
+            yield gr.update(), gr.update(), "", task_id, model_name, "🔄 已填充，点击下方「重新审查」按钮开始"
         else:
             html_render, status = view_task_fn(task_id)
-            yield html_render, status, task_id, "", gr.update(), ""
+            yield html_render, status, task_id, task_id, gr.update(), ""
 
     refresh_history_btn.click(fn=_refresh_history, inputs=[user_state], outputs=history_table)
     delete_task_btn.click(fn=_delete_task, inputs=[user_state, task_id_to_delete], outputs=[history_table, history_msg])
@@ -1411,15 +1393,15 @@ with gr.Blocks(title="专利审查智能体") as app:
     async def _on_retry(task_id, model_name, state):
         uid = _user_id(state)
         if not uid:
-            yield "请先登录", ""
+            yield "请先登录", "", None, gr.update(), gr.update()
             return
-        async for msg, html in retry_task_fn(task_id, model_name, uid):
-            yield msg, html
+        async for val in retry_task_fn(task_id, model_name, uid):
+            yield val
 
     retry_btn.click(
         fn=_on_retry,
         inputs=[retry_task_id, retry_model_dropdown, user_state],
-        outputs=[retry_msg, report_preview],
+        outputs=[retry_msg, retry_live_output, retry_report_download, report_preview, retry_step_timeline],
         show_progress="hidden",
     )
 

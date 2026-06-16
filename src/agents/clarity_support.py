@@ -6,6 +6,7 @@ from src.parser.patent_parser import PatentDocument, ReferenceDocument
 class ClaritySupportAgent(BaseExaminerAgent):
     agent_name = "清楚/支持"
     article = "专利法第26条第4款"
+    examination_scope = "权利要求书（结合说明书）"
     prompt_file = "04_clarity_support.txt"
 
     def build_user_message(
@@ -19,10 +20,10 @@ class ClaritySupportAgent(BaseExaminerAgent):
 发明名称: {patent.title}
 
 说明书相关部分:
-{patent.description[:3000]}
+{patent.description}
 
 权利要求书:
-{patent.claims[:5000]}
+{patent.claims}
 
 请重点判断：
 1. 权利要求是否以说明书为依据（支持）？
