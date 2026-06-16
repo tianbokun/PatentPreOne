@@ -35,7 +35,7 @@ class TaskManager:
                 )
             """)
             # Migrations for old schema
-            for col in ("live_output", "user_id"):
+            for col in ("live_output", "user_id", "app_id", "references_json", "report_html"):
                 try:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT DEFAULT ''")
                 except sqlite3.OperationalError:
@@ -43,13 +43,13 @@ class TaskManager:
 
     # ---- CRUD ----
 
-    def create_task(self, patent_name: str, patent_filename: str = "", model_name: str = "", user_id: str = "") -> str:
+    def create_task(self, patent_name: str, patent_filename: str = "", model_name: str = "", user_id: str = "", app_id: str = "", references_json: str = "") -> str:
         task_id = uuid.uuid4().hex[:12]
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
-                "INSERT INTO tasks (task_id, patent_name, patent_filename, model_name, created_at, status, user_id) VALUES (?,?,?,?,?,?,?)",
-                (task_id, patent_name, patent_filename, model_name, now, "running", user_id),
+                "INSERT INTO tasks (task_id, patent_name, patent_filename, model_name, created_at, status, user_id, app_id, references_json) VALUES (?,?,?,?,?,?,?,?,?)",
+                (task_id, patent_name, patent_filename, model_name, now, "running", user_id, app_id, references_json),
             )
         return task_id
 

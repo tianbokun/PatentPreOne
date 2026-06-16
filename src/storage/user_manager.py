@@ -87,3 +87,19 @@ class UserManager:
     def delete_session(self, token: str):
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("DELETE FROM sessions WHERE session_token=?", (token,))
+
+    def get_or_create_default_user(self) -> dict:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT user_id, username FROM users WHERE username='default'"
+            ).fetchone()
+            if row:
+                return dict(row)
+            user_id = uuid.uuid4().hex[:12]
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                "INSERT INTO users (user_id, username, password_hash, created_at) VALUES (?,?,?,?)",
+                (user_id, "default", "", now),
+            )
+            return {"user_id": user_id, "username": "default"}

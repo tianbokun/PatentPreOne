@@ -62,6 +62,9 @@ class PatentParser:
         doc.description = cls._extract_section(raw_text, cls.SECTIONS["description"])
         doc.description_full = raw_text
 
+        if not doc.claims and not doc.description and doc.raw_text.strip():
+            doc.description = doc.raw_text
+
         return doc
 
     @classmethod
@@ -88,26 +91,35 @@ class PatentParser:
             r"（\d{2}）\s*(.+?)(?:\n|$)",
         ]
         for pat in patterns:
-            m = re.search(pat, text[:500])
+            m = re.search(pat, text[:2000])
             if m:
                 return m.group(1).strip()
         lines = [l.strip() for l in text.split("\n") if l.strip() and len(l.strip()) > 5]
-        for line in lines[:20]:
+        for line in lines[:50]:
             if len(line) < 60 and not re.search(r"[＝=<>+\-*/]", line):
                 return line
-        return ""
+        first = next((l.strip() for l in text.split("\n") if l.strip()), "")
+        return first[:80] if first else ""
 
     @staticmethod
     def _extract_section(text: str, keywords: list[str]) -> str:
         lines = text.split("\n")
+
+        def _matches(line: str, kw_list: list[str]) -> bool:
+            raw = line.strip()
+            for kw in kw_list:
+                if kw in raw:
+                    return True
+            stripped = re.sub(r"\s+", "", raw)
+            for kw in kw_list:
+                if kw in stripped:
+                    return True
+            return False
+
         start_idx = -1
         for i, line in enumerate(lines):
-            stripped = re.sub(r"\s+", "", line.strip())
-            for kw in keywords:
-                if kw in stripped:
-                    start_idx = i + 1
-                    break
-            if start_idx >= 0:
+            if _matches(line, keywords):
+                start_idx = i + 1
                 break
 
         if start_idx < 0:
@@ -116,11 +128,13 @@ class PatentParser:
         end_keywords = ["权利要求书", "说明书", "摘要", "附图说明", "具体实施方式"]
         end_idx = len(lines)
         for i in range(start_idx, len(lines)):
-            stripped = re.sub(r"\s+", "", lines[i].strip())
+            raw = lines[i].strip()
+            stripped = re.sub(r"\s+", "", raw)
             for kw in end_keywords:
-                if kw in stripped and kw not in keywords[0]:
-                    end_idx = i
-                    break
+                if kw not in keywords[0]:
+                    if kw in raw or kw in stripped:
+                        end_idx = i
+                        break
             if end_idx < len(lines):
                 break
 

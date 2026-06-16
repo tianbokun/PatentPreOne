@@ -208,34 +208,14 @@ def do_logout(user_id_state: str):
 
 
 def auto_login_fn(browser_data):
-    if not browser_data or not browser_data.get("is_logged_in") or not browser_data.get("token"):
-        return (
-            gr.update(visible=True),
-            gr.update(visible=False),
-            "",
-            gr.update(value=[]),
-            gr.update(value=[]),
-            gr.update(value=[]),
-            gr.update(choices=[], value=None),
-            None,
-            None,
-            gr.update(value=browser_data.get("username", "") if browser_data else ""),
-        )
-    token = browser_data["token"]
-    user = user_manager.validate_session(token)
-    if user is None:
-        return (
-            gr.update(visible=True),
-            gr.update(visible=False),
-            "",
-            gr.update(value=[]),
-            gr.update(value=[]),
-            gr.update(value=[]),
-            gr.update(choices=[], value=None),
-            None,
-            None,
-            gr.update(value=browser_data.get("username", "")),
-        )
+    user = None
+    token = None
+    if browser_data and browser_data.get("token"):
+        user = user_manager.validate_session(browser_data["token"])
+        token = browser_data["token"]
+    if not user:
+        user = user_manager.get_or_create_default_user()
+        token = user_manager.create_session(user["user_id"], days=365)
     _USER_CACHE[user["user_id"]] = {**user, "_session_token": token}
     _ensure_api_configs(user["user_id"])
     api_list = refresh_api_list_fn(user["user_id"])
@@ -244,16 +224,12 @@ def auto_login_fn(browser_data):
     all_apps = app_manager.list_by_user(user["user_id"])
     app_choices = [f"{a['app_id']} | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'}" for a in all_apps]
     return (
-        gr.update(visible=False),
-        gr.update(visible=True),
-        f"✅ 欢迎回来, {user['username']}!",
         gr.update(value=api_list),
         gr.update(value=history),
         gr.update(value=app_list),
         gr.update(choices=app_choices, value=None),
         user,
-        browser_data,
-        gr.update(value=browser_data.get("username", "")),
+        {"is_logged_in": True, "token": token, "username": user["username"]},
     )
 
 
@@ -286,6 +262,21 @@ def remove_api_config_fn(user_id: str, name):
     mgr = get_api_manager(user_id)
     mgr.remove(name)
     return refresh_api_list_fn(user_id)
+
+
+def update_api_config_fn(user_id: str, name: str, new_model: str):
+    mgr = get_api_manager(user_id)
+    config = mgr.get_by_name(name)
+    if not config:
+        return "❌ 未找到配置", refresh_api_list_fn(user_id)
+    if not new_model:
+        return "❌ 请输入新模型名称", refresh_api_list_fn(user_id)
+    updated = APIConfig(
+        name=config.name, base_url=config.base_url, api_key=config.api_key,
+        model=new_model, is_active=config.is_active, timeout=config.timeout,
+    )
+    mgr.update(name, updated)
+    return f"✅ 已更新: {name} → 模型 {new_model}", refresh_api_list_fn(user_id)
 
 
 async def test_and_fetch_models(name, base_url, api_key):
@@ -331,6 +322,7 @@ class ExamSession:
         self.patent: Optional[PatentDocument] = None
         self.references: list[ReferenceDocument] = []
         self.temp_files: list[str] = []
+        self.app_id: str = ""
 
 
 session = ExamSession()
@@ -402,6 +394,7 @@ def set_patent_from_app(app_id: str, user_id: str) -> str:
         return "❌ 申请关联文件不存在"
     try:
         session.patent = PatentParser.parse(filepath)
+        session.app_id = app_id
         return f"✅ 已加载: {session.patent.summary()}"
     except Exception as e:
         return f"❌ 解析失败: {str(e)}"
@@ -421,6 +414,8 @@ def load_history_fn(user_id: str) -> list[list]:
     for t in tasks:
         results = json.loads(t["results_json"]) if t["results_json"] else []
         summary = TaskManager.summarize_results(results) if results else ""
+        refs_data = json.loads(t.get("references_json") or "[]")
+        ref_summary = f"{len(refs_data)}份" if refs_data else "无"
         rows.append([
             t["task_id"],
             t["patent_name"],
@@ -429,6 +424,8 @@ def load_history_fn(user_id: str) -> list[list]:
             t["completed_at"],
             {"running": "⏳ 进行中", "completed": "✅ 完成", "failed": "❌ 失败"}.get(t["status"], t["status"]),
             summary,
+            "🔄",
+            ref_summary,
         ])
     return rows
 
@@ -441,6 +438,19 @@ def view_task_fn(task_id: str) -> tuple[str, str]:
     status_map = {"running": "⏳ 进行中", "completed": "✅ 完成", "failed": "❌ 失败"}
     status_icon = status_map.get(task["status"], task["status"])
 
+    # References
+    refs_data = json.loads(task.get("references_json") or "[]")
+    refs_lines = []
+    for r in refs_data:
+        flags = []
+        if r.get("for_novelty"):
+            flags.append("新颖性")
+        if r.get("for_inventive"):
+            flags.append("创造性")
+        flag_str = f" ({', '.join(flags)})" if flags else ""
+        refs_lines.append(f"<li>{html.escape(r.get('filename', '-'))}{flag_str}</li>")
+    refs_html = f"""<tr><td style="padding:4px 8px;font-weight:bold;color:#555;">对比文件</td><td>{'无' if not refs_lines else f'<ul style="margin:4px 0;padding-left:20px;">{"".join(refs_lines)}</ul>'}</td></tr>"""
+
     # Input Info
     input_html = f"""
     <div style="border:1px solid #d0d0d0;border-radius:8px;padding:16px;margin-bottom:16px;background:#fafafa;">
@@ -451,6 +461,7 @@ def view_task_fn(task_id: str) -> tuple[str, str]:
             <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">模型</td><td>{task['model_name'] or '-'}</td></tr>
             <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">开始时间</td><td>{task['created_at'] or '-'}</td></tr>
             <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">完成时间</td><td>{task['completed_at'] or '进行中...'}</td></tr>
+            {refs_html}
         </table>
     </div>
     """
@@ -588,11 +599,19 @@ async def run_examination(patent_file, model_name, user_id: str, progress=gr.Pro
         return
 
     try:
+        refs_json = json.dumps([
+            {"filename": r.filename, "raw_text": r.raw_text, "title": r.title,
+             "for_novelty": r.for_novelty, "for_inventive": r.for_inventive}
+            for r in session.references
+        ], ensure_ascii=False)
+
         task_id = storage.create_task(
             patent_name=session.patent.title or session.patent.filename,
             patent_filename=session.patent.filename,
             model_name=model_name,
             user_id=user_id,
+            app_id=session.app_id,
+            references_json=refs_json,
         )
 
         mgr = get_api_manager(user_id)
@@ -682,9 +701,15 @@ async def run_examination(patent_file, model_name, user_id: str, progress=gr.Pro
                     report_path = os.path.join(tempfile.gettempdir(), "patent_exam_report.html")
                     with open(report_path, "w", encoding="utf-8") as f:
                         f.write(html_report)
+                    results_dict = state.to_report_dict()
                     results_list = [
-                        {"name": r.name, "status": r.status, "passed": r.passed, "summary": r.summary}
-                        for r in state.results
+                        {
+                            "name": r["name"],
+                            "status": r["status"],
+                            "passed": r["status"] == "合规",
+                            "summary": f"{r['status']}: {r['reason'][:100]}" if r["reason"] else r["status"],
+                        }
+                        for r in results_dict["results"]
                     ]
                     storage.complete_task(task_id, results_list, html_report, md_report)
                     yield "✅ 审查完成!", flush_live(), report_path, html_report
@@ -712,6 +737,184 @@ async def run_examination(patent_file, model_name, user_id: str, progress=gr.Pro
 
 
 # ============================================================
+# Retry / Re-examine (from Reports tab)
+# ============================================================
+async def retry_task_fn(task_id: str, model_name: str, user_id: str, progress=gr.Progress()):
+    if not task_id or not model_name:
+        yield "请选择任务和模型", ""
+        return
+
+    task = storage.get_task(task_id)
+    if task is None:
+        yield "❌ 任务不存在", ""
+        return
+
+    # Find patent file path
+    filepath = ""
+    app_id = task.get("app_id", "") or ""
+    if app_id:
+        app = app_manager.get(app_id)
+        if app:
+            filepath = app.get("patent_file_path", "") or ""
+
+    if not filepath or not os.path.isfile(filepath):
+        yield "❌ 无法找到原始专利文件。请前往「专利审查」标签页手动上传后重新审查。", ""
+        return
+
+    if task["user_id"] != user_id:
+        yield "❌ 无权操作此任务", ""
+        return
+
+    try:
+        patent = PatentParser.parse(filepath)
+    except Exception as e:
+        yield f"❌ 专利文件重新解析失败: {str(e)}", ""
+        return
+
+    # Load saved references
+    refs_data = json.loads(task.get("references_json") or "[]")
+    references = [
+        ReferenceDocument(
+            filename=r["filename"], raw_text=r["raw_text"],
+            title=r.get("title", ""),
+            for_novelty=r.get("for_novelty", False),
+            for_inventive=r.get("for_inventive", False),
+        )
+        for r in refs_data
+    ]
+
+    try:
+        new_task_id = storage.create_task(
+            patent_name=patent.title or patent.filename,
+            patent_filename=patent.filename,
+            model_name=model_name,
+            user_id=user_id,
+            app_id=app_id,
+        )
+
+        mgr = get_api_manager(user_id)
+        llm_manager = LLMManager(mgr.get_active())
+        pipeline = PatentExamPipeline(llm_manager, knowledge_base)
+
+        names = ["保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
+        event_queue: asyncio.Queue = asyncio.Queue()
+
+        def on_progress(name, percent):
+            idx = names.index(name) if name in names else 0
+            progress((idx + 1) / len(names), desc=f"正在审查: {name}")
+
+        def on_phase(name, phase):
+            event_queue.put_nowait(("phase", name, phase))
+
+        def on_token(name, token):
+            event_queue.put_nowait(("token", name, token))
+
+        pipeline.on_progress = on_progress
+        pipeline.on_phase = on_phase
+        pipeline.on_token = on_token
+
+        live_lines = []
+        token_buffer = ""
+        current_name = ""
+        last_yield = 0.0
+        progress_msg = ""
+
+        def flush_live():
+            return "\n".join(live_lines[-40:])
+
+        async def run_pipeline():
+            try:
+                state = await pipeline.run(
+                    patent=patent,
+                    references=references,
+                    model_name=model_name if model_name and model_name != "默认" else None,
+                )
+                await event_queue.put(("done", state))
+            except Exception as e:
+                tb = traceback.format_exc()
+                await event_queue.put(("error", f"{str(e)}\n\n```\n{tb}\n```"))
+
+        pipeline_task = asyncio.create_task(run_pipeline())
+
+        while True:
+            item = await event_queue.get()
+
+            if item[0] == "phase":
+                _, name, phase = item
+                if name != current_name:
+                    current_name = name
+                    live_lines.append(f"---\n## 🔍 审查: {name}")
+                live_lines.append(f"- ⏳ {phase}")
+                progress_msg = f"⏳ 正在审查: {name}"
+                now = time.time()
+                if now - last_yield > 0.15 or "审查完成" in phase:
+                    yield progress_msg, flush_live()
+                    last_yield = now
+
+            elif item[0] == "token":
+                _, name, token = item
+                token_buffer += token
+                if current_name != name:
+                    current_name = name
+                    live_lines.append(f"---\n## 🔍 审查: {name}")
+                now = time.time()
+                if (now - last_yield > 0.3) or ("\n" in token):
+                    display = token_buffer.replace("\n", "\n  ")
+                    live_lines.append(f"📝 `{display}`")
+                    token_buffer = ""
+                    progress_msg = f"⏳ LLM 响应中... ({name})"
+                    yield progress_msg, flush_live()
+                    last_yield = now
+
+            elif item[0] == "done":
+                _, state = item
+                if token_buffer.strip():
+                    live_lines.append(f"📝 `{token_buffer}`")
+                token_buffer = ""
+                full_log = "\n".join(live_lines[-200:])
+                storage.update_live_output(new_task_id, full_log)
+
+                try:
+                    html_report = generate_html_report(state)
+                    md_report = generate_markdown_report(state)
+                    report_path = os.path.join(tempfile.gettempdir(), "patent_exam_retry_report.html")
+                    with open(report_path, "w", encoding="utf-8") as f:
+                        f.write(html_report)
+                    results_dict = state.to_report_dict()
+                    results_list = [
+                        {
+                            "name": r["name"],
+                            "status": r["status"],
+                            "passed": r["status"] == "合规",
+                            "summary": f"{r['status']}: {r['reason'][:100]}" if r["reason"] else r["status"],
+                        }
+                        for r in results_dict["results"]
+                    ]
+                    storage.complete_task(new_task_id, results_list, html_report, md_report)
+                    yield "✅ 重新审查完成!", html_report
+                except Exception as e:
+                    tb = traceback.format_exc()
+                    storage.fail_task(new_task_id, f"{str(e)}\n{tb}")
+                    yield f"❌ 报告生成失败: {str(e)}", ""
+                break
+
+            elif item[0] == "error":
+                _, msg = item
+                if token_buffer.strip():
+                    live_lines.append(f"📝 `{token_buffer}`")
+                live_lines.append(f"❌ **错误**: {msg}")
+                full_log = "\n".join(live_lines[-200:])
+                storage.update_live_output(new_task_id, full_log)
+                storage.fail_task(new_task_id, msg)
+                yield f"❌ 审查失败: {msg}", ""
+                break
+
+    except Exception as e:
+        tb = traceback.format_exc()
+        yield f"❌ 启动失败: {str(e)}\n\n```\n{tb}\n```", ""
+
+
+# ============================================================
 # Build Gradio Interface
 # ============================================================
 with gr.Blocks(title="专利审查智能体") as app:
@@ -720,29 +923,24 @@ with gr.Blocks(title="专利审查智能体") as app:
     # ---- State ----
     user_state = gr.State()
 
-    # ========== Login Section ==========
-    with gr.Column(visible=True, elem_id="login_section") as login_section:
+    # ========== Login Section (保留下层组件结构，但默认隐藏) ==========
+    with gr.Column(visible=False, elem_id="login_section") as login_section:
         gr.HTML("""<div class="login-brand">
             <h1>📋 基于大模型的专利审查智能体</h1>
             <p class="login-subtitle">登录以开始使用</p>
         </div>""")
-
         login_mode = gr.Radio(["登录", "注册"], value="登录", label="", elem_id="login_tabs")
-
         with gr.Column(visible=True) as login_form:
             login_username = gr.Textbox(label="用户名 / 邮箱", placeholder="请输入用户名", elem_id="login_username")
             login_password = gr.Textbox(label="密码", type="password", placeholder="请输入密码")
             remember_me = gr.Checkbox(label="记住密码", value=True)
             login_btn = gr.Button("🔑 登录", variant="primary", size="lg")
-
         with gr.Column(visible=False) as register_form:
             reg_username = gr.Textbox(label="用户名", placeholder="请设置用户名")
             reg_password = gr.Textbox(label="密码", type="password", placeholder="请设置密码")
             reg_confirm = gr.Textbox(label="确认密码", type="password", placeholder="再次输入密码")
             register_btn = gr.Button("📝 注册", variant="primary", size="lg")
-
         login_msg = gr.Markdown("")
-
         gr.HTML("""<div class="social-divider"><span>─── 或使用以下方式 ───</span></div>""")
         with gr.Row():
             google_btn = gr.Button("🇬 Google", variant="secondary", size="sm")
@@ -760,11 +958,11 @@ with gr.Blocks(title="专利审查智能体") as app:
 
 
     # ========== Main Content ==========
-    with gr.Column(visible=False, elem_id="main_content") as main_content:
+    with gr.Column(visible=True, elem_id="main_content") as main_content:
         with gr.Row():
             gr.Markdown("### 专利审查智能体")
-            logout_btn = gr.Button("🚪 退出登录", variant="stop", scale=0, min_width=120)
-        user_greeting = gr.Markdown("")
+            logout_btn = gr.Button("🚪 退出登录", variant="stop", scale=0, min_width=120, visible=False)
+        user_greeting = gr.Markdown("", visible=False)
 
         with gr.Tabs():
             # ========== Tab 1: API 管理 ==========
@@ -797,6 +995,13 @@ with gr.Blocks(title="专利审查智能体") as app:
                     api_delete_name = gr.Textbox(label="删除配置名称", scale=1, placeholder="输入要删除的名称")
                     api_delete_btn = gr.Button("🗑️ 删除", variant="stop", scale=1)
                 api_add_msg = gr.Textbox(label="操作结果", interactive=False)
+
+                gr.Markdown("---\n### 编辑 API 配置")
+                with gr.Row():
+                    api_edit_dropdown = gr.Dropdown(label="选择配置", choices=[], scale=1)
+                    api_edit_model = gr.Textbox(label="新模型名称", placeholder="deepseek-chat", scale=2)
+                    api_edit_btn = gr.Button("🔄 更新模型", variant="secondary", scale=1)
+                api_edit_msg = gr.Textbox(label="操作结果", interactive=False)
 
                 gr.Markdown("---\n### 🏭 系统提供商状态")
                 gr.Markdown("系统内置的 LLM 提供商（通过环境变量配置）：")
@@ -889,8 +1094,8 @@ with gr.Blocks(title="专利审查智能体") as app:
                     task_id_to_delete = gr.Textbox(label="输入任务 ID 删除", placeholder="task_id", scale=2)
                     delete_task_btn = gr.Button("🗑️ 删除", variant="stop", scale=1)
                 history_table = gr.Dataframe(
-                    headers=["任务ID", "专利名称", "模型", "创建时间", "完成时间", "状态", "结果摘要"],
-                    value=[],
+                    headers=["任务ID", "专利名称", "模型", "创建时间", "完成时间", "状态", "结果摘要", "操作", "对比文件"],
+                    value=[["", "", "", "", "", "", "", "", ""]],
                     label="审查任务列表",
                     interactive=False,
                     wrap=True,
@@ -902,6 +1107,15 @@ with gr.Blocks(title="专利审查智能体") as app:
                 view_task_btn = gr.Button("🔍 查看报告", variant="primary")
                 history_status = gr.Markdown("等待查看...")
                 report_preview = gr.HTML(label="审查报告", value="<p style='color:gray;'>请先查看一个报告。</p>")
+
+                gr.Markdown("---\n### 🔄 重新审查")
+                gr.Markdown("选择历史任务，更换模型重新执行审查。仅支持从申请库加载的任务。")
+                with gr.Row():
+                    retry_task_id = gr.Textbox(label="任务 ID", scale=1, interactive=False)
+                    retry_model_dropdown = gr.Dropdown(label="选择模型", choices=[], scale=2)
+                with gr.Row():
+                    retry_btn = gr.Button("🔄 重新审查", variant="primary", scale=1)
+                retry_msg = gr.Textbox(label="审查进度", interactive=False)
 
             # ========== Tab 5: 使用说明 ==========
             with gr.TabItem("📖 使用说明"):
@@ -937,55 +1151,51 @@ with gr.Blocks(title="专利审查智能体") as app:
     def _user_id(state):
         return state.get("user_id", "") if state else ""
 
-    # ---- Login / Register ----
-    def _coming_soon(name):
-        gr.Info(f"🔜 {name} 登录即将开放，敬请期待")
-        return ""
+    # ---- Login / Register (保留供将来启用) ----
+    # def _coming_soon(name):
+    #     gr.Info(f"🔜 {name} 登录即将开放，敬请期待")
+    #     return ""
+    # login_btn.click(
+    #     fn=do_login,
+    #     inputs=[login_username, login_password, remember_me],
+    #     outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_state, browser_session],
+    #     show_progress="hidden",
+    # ).success(
+    #     fn=lambda state: gr.update(choices=[c.name for c in get_api_manager(state["user_id"]).get_all()]) if state else gr.update(),
+    #     inputs=[user_state],
+    #     outputs=model_selector,
+    #     show_progress="hidden",
+    # )
+    # register_btn.click(fn=do_register, inputs=[reg_username, reg_password, reg_confirm], outputs=login_msg)
+    # login_mode.change(
+    #     fn=lambda mode: (gr.update(visible=(mode == "登录")), gr.update(visible=(mode == "注册"))),
+    #     inputs=login_mode,
+    #     outputs=[login_form, register_form],
+    # )
+    # google_btn.click(fn=lambda: _coming_soon("Google"), outputs=login_msg)
+    # github_btn.click(fn=lambda: _coming_soon("GitHub"), outputs=login_msg)
+    # wechat_btn.click(fn=lambda: _coming_soon("微信"), outputs=login_msg)
+    # qq_btn.click(fn=lambda: _coming_soon("QQ"), outputs=login_msg)
+    # def _logout_wrapper(state):
+    #     result = list(do_logout(state.get("user_id", "") if state else ""))
+    #     result.append(None)
+    #     result.append(None)
+    #     return tuple(result)
+    # logout_btn.click(
+    #     fn=_logout_wrapper,
+    #     inputs=[user_state],
+    #     outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_greeting, live_output, user_state, browser_session],
+    # )
+
     def _safe_update_model_selector(state):
         try:
             if not state or "user_id" not in state:
                 return gr.update()
-            choices = [c.name for c in get_api_manager(state["user_id"]).get_all()]
-            return gr.update(choices=choices)
+            configs = get_api_manager(state["user_id"]).get_all()
+            choices = [(f"{c.name} ({c.model})", c.name) for c in configs]
+            return gr.update(choices=choices, value=choices[0][1] if choices else None)
         except Exception:
             return gr.update()
-    login_btn.click(
-        fn=do_login,
-        inputs=[login_username, login_password, remember_me],
-        outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_state, browser_session],
-        show_progress="hidden",
-    ).success(
-        fn=lambda state: _safe_update_model_selector(state),
-        inputs=[user_state],
-        outputs=model_selector,
-        show_progress="hidden",
-    )
-    register_btn.click(fn=do_register, inputs=[reg_username, reg_password, reg_confirm], outputs=login_msg)
-
-    # ---- Login/Register toggle ----
-    login_mode.change(
-        fn=lambda mode: (gr.update(visible=(mode == "登录")), gr.update(visible=(mode == "注册"))),
-        inputs=login_mode,
-        outputs=[login_form, register_form],
-    )
-
-    # ---- Social buttons (coming soon) ----
-    google_btn.click(fn=lambda: _coming_soon("Google"), outputs=login_msg)
-    github_btn.click(fn=lambda: _coming_soon("GitHub"), outputs=login_msg)
-    wechat_btn.click(fn=lambda: _coming_soon("微信"), outputs=login_msg)
-    qq_btn.click(fn=lambda: _coming_soon("QQ"), outputs=login_msg)
-
-    # ---- Logout ----
-    def _logout_wrapper(state):
-        result = list(do_logout(state.get("user_id", "") if state else ""))
-        result.append(None)  # user_state
-        result.append(None)  # browser_session
-        return tuple(result)
-    logout_btn.click(
-        fn=_logout_wrapper,
-        inputs=[user_state],
-        outputs=[login_section, main_content, login_msg, api_table, history_table, app_table, patent_app_dropdown, user_greeting, live_output, user_state, browser_session],
-    )
 
     # ---- API Management (Tab 1) ----
     def _refresh_api(state):
@@ -1000,13 +1210,74 @@ with gr.Blocks(title="专利审查智能体") as app:
         uid = _user_id(state)
         return remove_api_config_fn(uid, name)
 
-    refresh_btn.click(fn=_refresh_api, inputs=[user_state], outputs=api_table)
+    def _edit_api(state, name, new_model):
+        uid = _user_id(state)
+        return update_api_config_fn(uid, name, new_model)
+
+    def _refresh_model_selector(state):
+        try:
+            uid = _user_id(state)
+            mgr = get_api_manager(uid)
+            configs = mgr.get_all()
+            choices = [(f"{c.name} ({c.model})", c.name) for c in configs]
+            return gr.update(choices=choices, value=choices[0][1] if choices else None)
+        except Exception:
+            return gr.update()
+
+    def _refresh_edit_dropdown(state):
+        try:
+            uid = _user_id(state)
+            configs = get_api_manager(uid).get_all()
+            choices = [(f"{c.name} ({c.model})", c.name) for c in configs]
+            return gr.update(choices=choices, value=None)
+        except Exception:
+            return gr.update()
+
+    def _refresh_retry_model_dropdown(state):
+        try:
+            uid = _user_id(state)
+            configs = get_api_manager(uid).get_all()
+            choices = [(f"{c.name} ({c.model})", c.name) for c in configs]
+            return gr.update(choices=choices, value=choices[0][1] if choices else None)
+        except Exception:
+            return gr.update()
+
+    refresh_btn.click(fn=_refresh_api, inputs=[user_state], outputs=api_table).then(
+        fn=_refresh_model_selector, inputs=[user_state], outputs=model_selector,
+    ).then(
+        fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
+    ).then(
+        fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
+    )
     api_add_btn.click(
         fn=_add_api,
         inputs=[user_state, api_name, api_url, api_key, api_model_dropdown, api_model_fallback],
         outputs=[api_add_msg, api_table],
+    ).then(
+        fn=_refresh_model_selector, inputs=[user_state], outputs=model_selector,
+    ).then(
+        fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
+    ).then(
+        fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
     )
-    api_delete_btn.click(fn=_remove_api, inputs=[user_state, api_delete_name], outputs=api_table)
+    api_delete_btn.click(fn=_remove_api, inputs=[user_state, api_delete_name], outputs=api_table).then(
+        fn=_refresh_model_selector, inputs=[user_state], outputs=model_selector,
+    ).then(
+        fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
+    ).then(
+        fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
+    )
+    api_edit_btn.click(
+        fn=_edit_api,
+        inputs=[user_state, api_edit_dropdown, api_edit_model],
+        outputs=[api_edit_msg, api_table],
+    ).then(
+        fn=_refresh_model_selector, inputs=[user_state], outputs=model_selector,
+    ).then(
+        fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
+    ).then(
+        fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
+    )
     test_fetch_btn.click(
         fn=lambda n, u, k: asyncio.run(test_and_fetch_models(n, u, k)),
         inputs=[api_name, api_url, api_key],
@@ -1089,12 +1360,6 @@ with gr.Blocks(title="专利审查智能体") as app:
         async for val in run_examination(patent_file, model_name, uid, progress=progress):
             yield val
 
-    def _refresh_model_selector(state):
-        uid = _user_id(state)
-        mgr = get_api_manager(uid)
-        names = [c.name for c in mgr.get_all()]
-        return gr.update(choices=names, value=names[0] if names else None)
-
     patent_filter_input.change(fn=_filter_patent_apps, inputs=[patent_filter_input, user_state], outputs=patent_app_dropdown)
     patent_app_dropdown.select(fn=_load_patent_app, inputs=[patent_app_dropdown, user_state], outputs=app_load_result)
     parse_btn.click(fn=parse_patent_file, inputs=patent_file, outputs=parse_result)
@@ -1114,22 +1379,64 @@ with gr.Blocks(title="专利审查智能体") as app:
     def _view_task(task_id):
         return view_task_fn(task_id)
 
-    def _on_row_select(evt: gr.SelectData, state):
+    async def _on_row_select(evt: gr.SelectData, state):
         uid = _user_id(state)
-        return on_row_select_fn(evt, uid)
+        if not uid:
+            yield gr.update(), gr.update(), "", "", gr.update(), ""
+            return
+        tasks = storage.list_tasks_by_user(uid, 100)
+        row_idx = evt.index[0]
+        col_idx = evt.index[1]
+        if row_idx >= len(tasks):
+            yield gr.update(), gr.update(), "", "", gr.update(), ""
+            return
+        task_id = tasks[row_idx]["task_id"]
+        if col_idx == 7:
+            configs = get_api_manager(uid).get_all()
+            model_name = configs[0].name if configs else ""
+            if not model_name:
+                yield gr.update(), gr.update(), "", task_id, gr.update(), "❌ 没有可用模型"
+                return
+            async for msg, html in retry_task_fn(task_id, model_name, uid):
+                yield html if html else gr.update(), gr.update(), "", task_id, model_name, msg
+        else:
+            html_render, status = view_task_fn(task_id)
+            yield html_render, status, task_id, "", gr.update(), ""
 
     refresh_history_btn.click(fn=_refresh_history, inputs=[user_state], outputs=history_table)
     delete_task_btn.click(fn=_delete_task, inputs=[user_state, task_id_to_delete], outputs=[history_table, history_msg])
     view_task_btn.click(fn=_view_task, inputs=task_id_view, outputs=[report_preview, history_status])
-    history_table.select(fn=_on_row_select, inputs=[user_state], outputs=[report_preview, history_status, task_id_view])
+    history_table.select(fn=_on_row_select, inputs=[user_state], outputs=[report_preview, history_status, task_id_view, retry_task_id, retry_model_dropdown, retry_msg])
+
+    async def _on_retry(task_id, model_name, state):
+        uid = _user_id(state)
+        if not uid:
+            yield "请先登录", ""
+            return
+        async for msg, html in retry_task_fn(task_id, model_name, uid):
+            yield msg, html
+
+    retry_btn.click(
+        fn=_on_retry,
+        inputs=[retry_task_id, retry_model_dropdown, user_state],
+        outputs=[retry_msg, report_preview],
+        show_progress="hidden",
+    )
 
     # ---- Auto-login (page load) ----
     app.load(
         fn=auto_login_fn,
         inputs=[browser_session],
-        outputs=[login_section, main_content, user_greeting, api_table, history_table, app_table, patent_app_dropdown, user_state, browser_session, login_username],
+        outputs=[api_table, history_table, app_table, patent_app_dropdown, user_state, browser_session],
         show_progress="hidden",
+    ).then(
+        fn=_refresh_model_selector, inputs=[user_state], outputs=model_selector,
+    ).then(
+        fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
+    ).then(
+        fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
     )
+
 
 if __name__ == "__main__":
     app.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Soft(), share=False, css=CUSTOM_CSS,

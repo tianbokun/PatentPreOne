@@ -112,12 +112,23 @@ class LLMClient:
     @staticmethod
     async def test_and_fetch_models(config: APIConfig) -> tuple[str, list[str]]:
         client = LLMClient(config)
-        result = await client.test_connection()
         try:
             models = await client.fetch_models()
-            return result, models
         except RuntimeError:
-            return result, []
+            models = []
+        if models:
+            config.model = models[0]
+            client = LLMClient(config)
+        try:
+            result = await client.test_connection()
+            return result, models
+        except RuntimeError as e:
+            if models:
+                raise
+            raise RuntimeError(
+                f"连接测试失败且无法获取模型列表: {e}\n"
+                "请确认 URL 和 API Key 正确，并在添加后手动输入模型名称。"
+            )
 
 
 class LLMManager:
