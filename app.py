@@ -15,6 +15,8 @@ from src.pipeline.orchestrator import PatentExamPipeline
 from src.pipeline.state import PipelineState
 from src.reporter.generator import generate_html_report, generate_markdown_report
 
+from src.domain import ApplicationFileSet, FILE_TYPE_DEFINITIONS, FILE_TYPE_KEYS, FILE_TYPE_DISPLAY
+
 from app.settings import storage, user_manager, app_manager, _USER_CACHE, get_api_manager, ensure_api_configs
 from app.application.report_service import load_history, view_task, delete_task
 from app.application.api_config_service import list_configs as list_api_configs
@@ -189,7 +191,7 @@ def do_login(username: str, password: str, remember_me: bool):
             "",
         )
     _USER_CACHE[user["user_id"]] = user
-    _ensure_api_configs(user["user_id"])
+    ensure_api_configs(user["user_id"])
     api_list = list_api_configs(user["user_id"])
     history = load_history(user["user_id"])
     app_list = load_app_list_fn(user["user_id"])
@@ -242,6 +244,26 @@ def do_logout(user_id_state: str):
     )
 
 
+def _app_has_files(a: dict) -> bool:
+    file_set = a.get("file_set", ApplicationFileSet())
+    if file_set.files:
+        return True
+    filepath = a.get("patent_file_path", "")
+    if filepath and os.path.isfile(filepath):
+        return True
+    return False
+
+
+def _app_choice_str(a: dict) -> str:
+    file_set = a.get("file_set", ApplicationFileSet())
+    if file_set.files:
+        f_summary = file_set.display_summary()
+    else:
+        f_path = a.get("patent_file_path", "")
+        f_summary = os.path.basename(f_path) if f_path else "无文件"
+    return f"{a['app_id']} | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'} [{f_summary}]"
+
+
 def auto_login_fn(browser_data):
     user = None
     token = None
@@ -252,12 +274,12 @@ def auto_login_fn(browser_data):
         user = user_manager.get_or_create_default_user()
         token = user_manager.create_session(user["user_id"], days=365)
     _USER_CACHE[user["user_id"]] = {**user, "_session_token": token}
-    _ensure_api_configs(user["user_id"])
+    ensure_api_configs(user["user_id"])
     api_list = list_api_configs(user["user_id"])
     history = load_history(user["user_id"])
     app_list = load_app_list_fn(user["user_id"])
     all_apps = app_manager.list_by_user(user["user_id"])
-    app_choices = [f"{a['app_id']} | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'}" for a in all_apps]
+    app_choices = [_app_choice_str(a) for a in all_apps if _app_has_files(a)]
     return (
         gr.update(value=api_list),
         gr.update(value=history),
@@ -291,11 +313,15 @@ def load_app_list_fn(user_id: str) -> list[list]:
     apps = app_manager.list_by_user(user_id)
     rows = []
     for a in apps:
+        if not _app_has_files(a):
+            continue
+        file_set = a.get("file_set", ApplicationFileSet())
+        file_summary = file_set.display_summary() if file_set.files else (a["patent_filename"] or "-")
         rows.append([
             a["app_id"][:8] + "...",
             a["patent_title"] or "-",
             a["applicant_name"] or "-",
-            a["patent_filename"] or "-",
+            file_summary,
             a["created_at"],
         ])
     return rows
@@ -305,24 +331,35 @@ def search_apps_fn(user_id: str, keyword: str) -> list[list]:
     apps = app_manager.search(user_id, keyword) if keyword.strip() else app_manager.list_by_user(user_id)
     rows = []
     for a in apps:
+        if not _app_has_files(a):
+            continue
+        file_set = a.get("file_set", ApplicationFileSet())
+        file_summary = file_set.display_summary() if file_set.files else (a["patent_filename"] or "-")
         rows.append([
             a["app_id"],
             a["patent_title"] or "-",
             a["applicant_name"] or "-",
-            a["patent_filename"] or "-",
+            file_summary,
             a["created_at"],
         ])
     return rows
 
 
-def create_app_fn(user_id: str, applicant_name: str, patent_title: str, file_obj) -> str:
-    filepath = file_obj.name if file_obj else None
+def create_app_fn(user_id: str, applicant_name: str, patent_title: str, **file_kwargs) -> str:
+    from src.domain import FILE_TYPE_KEYS
+    files = {}
+    for type_key in FILE_TYPE_KEYS:
+        fpath = _file_path(file_kwargs.get(type_key))
+        if fpath is not None:
+            files[type_key] = fpath
+    if not files:
+        return "❌ 请至少上传一个文件"
     try:
         app_id = app_manager.create(
             user_id=user_id,
             applicant_name=applicant_name,
             patent_title=patent_title,
-            source_filepath=filepath,
+            files=files,
         )
         return f"✅ 申请已创建 (ID: {app_id[:8]}...)"
     except Exception as e:
@@ -345,6 +382,18 @@ def set_patent_from_app(app_id: str, user_id: str) -> str:
     app = app_manager.get(app_id)
     if app is None:
         return "❌ 申请不存在"
+
+    file_set = app.get("file_set", ApplicationFileSet())
+    if file_set.files:
+        file_paths = file_set.get_file_paths()
+        try:
+            session.patent = PatentParser.parse_fileset(file_paths)
+            session.app_id = app_id
+            types_display = file_set.display_summary()
+            return f"✅ 已加载 ({len(file_paths)} 个文件): [{types_display}]\n{session.patent.summary()}"
+        except Exception as e:
+            return f"❌ 解析失败: {str(e)}"
+
     filepath = app.get("patent_file_path", "")
     if not filepath or not os.path.isfile(filepath):
         return "❌ 申请关联文件不存在"
@@ -358,27 +407,37 @@ def set_patent_from_app(app_id: str, user_id: str) -> str:
 
 def get_app_search_choices(user_id: str) -> list[str]:
     apps = app_manager.list_by_user(user_id, limit=50)
-    return [f"{a['app_id']} | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'}" for a in apps]
+    return [_app_choice_str(a) for a in apps if _app_has_files(a)]
 
 
 # ============================================================
 # Examination session
 # ============================================================
-def parse_patent_file(file_obj) -> str:
+def _file_path(file_obj) -> str | None:
     if file_obj is None:
+        return None
+    if isinstance(file_obj, str):
+        return file_obj
+    return getattr(file_obj, "name", None) or str(file_obj)
+
+
+def parse_patent_file(file_obj) -> str:
+    fpath = _file_path(file_obj)
+    if fpath is None:
         return "请上传专利文件"
     try:
-        session.patent = PatentParser.parse(file_obj.name)
+        session.patent = PatentParser.parse(fpath)
         return f"✅ 解析成功\n{session.patent.summary()}"
     except Exception as e:
         return f"❌ 解析失败: {str(e)}"
 
 
 def add_reference_file(file_obj, for_novelty, for_inventive) -> str:
-    if file_obj is None:
+    fpath = _file_path(file_obj)
+    if fpath is None:
         return "请选择对比文件"
     try:
-        doc = PatentParser.parse_reference(file_obj.name)
+        doc = PatentParser.parse_reference(fpath)
         doc.for_novelty = for_novelty
         doc.for_inventive = for_inventive
         session.references.append(doc)
@@ -570,7 +629,9 @@ async def run_examination(patent_file, model_name, user_id: str, progress=gr.Pro
 # ============================================================
 # Retry / Re-examine (from Reports tab)
 # ============================================================
-async def retry_task_fn(task_id: str, model_name: str, user_id: str, progress=gr.Progress()):
+async def retry_task_fn(task_id: str, model_name: str, user_id: str,
+                        selected_types: Optional[list[str]] = None,
+                        progress=gr.Progress()):
     if not task_id or not model_name:
         yield "请选择任务和模型", "", None, None, render_step_timeline("", set())
         return
@@ -580,26 +641,39 @@ async def retry_task_fn(task_id: str, model_name: str, user_id: str, progress=gr
         yield "❌ 任务不存在", "", None, None, render_step_timeline("", set())
         return
 
-    # Find patent file path
-    filepath = ""
-    app_id = task.get("app_id", "") or ""
-    if app_id:
-        app = app_manager.get(app_id)
-        if app:
-            filepath = app.get("patent_file_path", "") or ""
-
-    if not filepath or not os.path.isfile(filepath):
-        yield "❌ 无法找到原始专利文件。请前往「专利审查」标签页手动上传后重新审查。", "", None, None, render_step_timeline("", set())
-        return
-
     if task["user_id"] != user_id:
         yield "❌ 无权操作此任务", "", None, None, render_step_timeline("", set())
         return
 
-    try:
-        patent = PatentParser.parse(filepath)
-    except Exception as e:
-        yield f"❌ 专利文件重新解析失败: {str(e)}", "", None, None, render_step_timeline("", set())
+    # Find patent file path from application
+    app_id = task.get("app_id", "") or ""
+    patent = None
+
+    if app_id:
+        app = app_manager.get(app_id)
+        if app:
+            file_set = app.get("file_set", ApplicationFileSet())
+            if file_set.files:
+                if selected_types:
+                    file_set = file_set.filter(selected_types)
+                file_paths = file_set.get_file_paths()
+                if file_paths:
+                    try:
+                        patent = PatentParser.parse_fileset(file_paths)
+                    except Exception as e:
+                        yield f"❌ 文件解析失败: {str(e)}", "", None, None, render_step_timeline("", set())
+                        return
+            else:
+                filepath = app.get("patent_file_path", "") or ""
+                if filepath and os.path.isfile(filepath):
+                    try:
+                        patent = PatentParser.parse(filepath)
+                    except Exception as e:
+                        yield f"❌ 文件解析失败: {str(e)}", "", None, None, render_step_timeline("", set())
+                        return
+
+    if patent is None:
+        yield "❌ 无法找到原始专利文件。请前往「专利审查」标签页手动上传后重新审查。", "", None, None, render_step_timeline("", set())
         return
 
     # Load saved references
@@ -732,8 +806,17 @@ with gr.Blocks(title="专利审查智能体") as app:
                 with gr.Row():
                     app_title = gr.Textbox(label="专利名称", scale=2)
                     app_applicant = gr.Textbox(label="申请人", scale=1)
+                gr.Markdown("#### 上传文件（按类型上传，至少上传一个）")
                 with gr.Row():
-                    app_file = gr.File(label="上传专利文件 (PDF/DOC/DOCX/TXT)", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=2)
+                    file_claims = gr.File(label="权利要求书", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
+                    file_description = gr.File(label="说明书", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
+                with gr.Row():
+                    file_abstract = gr.File(label="说明书摘要", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
+                    file_drawings = gr.File(label="说明书附图", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
+                with gr.Row():
+                    file_request_form = gr.File(label="发明专利请求书", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
+                    file_exam_request = gr.File(label="实质审查请求书", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
+                with gr.Row():
                     create_app_btn = gr.Button("📦 创建申请", variant="primary", scale=1)
                 app_create_msg = gr.Textbox(label="操作结果", interactive=False)
                 gr.Markdown("---\n### 我的申请列表")
@@ -742,7 +825,7 @@ with gr.Blocks(title="专利审查智能体") as app:
                     app_search_t2_btn = gr.Button("🔍 搜索", variant="secondary", scale=1)
                     refresh_app_btn = gr.Button("🔄 刷新", variant="secondary", scale=1)
                 app_table = gr.Dataframe(
-                    headers=["ID", "专利名称", "申请人", "文件名", "创建时间"],
+                    headers=["ID", "专利名称", "申请人", "已上传文件", "创建时间"],
                     value=[],
                     label="申请列表",
                     interactive=False,
@@ -831,6 +914,11 @@ with gr.Blocks(title="专利审查智能体") as app:
                 with gr.Row():
                     retry_task_id = gr.Textbox(label="任务 ID", scale=1, interactive=False)
                     retry_model_dropdown = gr.Dropdown(label="选择模型", choices=[], scale=2)
+                retry_file_select = gr.CheckboxGroup(
+                    label="选择审查文件（默认全选，取消勾选可排除部分文件）",
+                    choices=[],
+                    value=[],
+                )
                 with gr.Row():
                     retry_btn = gr.Button("🔄 重新审查", variant="primary", scale=1)
                 retry_msg = gr.Markdown("等待开始...")
@@ -1046,14 +1134,25 @@ with gr.Blocks(title="专利审查智能体") as app:
     )
 
     # ---- Application Management (Tab 2) ----
-    def _create_app(state, title, applicant, file_obj):
+    def _create_app(state, title, applicant,
+                    file_claims, file_description, file_abstract,
+                    file_drawings, file_request_form, file_exam_request):
         uid = _user_id(state)
-        msg = create_app_fn(uid, applicant, title, file_obj)
-        return msg, load_app_list_fn(uid)
+        msg = create_app_fn(uid, applicant, title,
+                            claims=file_claims, description=file_description,
+                            abstract=file_abstract, drawings=file_drawings,
+                            request_form=file_request_form, exam_request=file_exam_request)
+        app_list = load_app_list_fn(uid)
+        all_apps = app_manager.list_by_user(uid)
+        app_choices = [_app_choice_str(a) for a in all_apps if _app_has_files(a)]
+        return msg, app_list, gr.update(choices=app_choices, value=None)
 
     def _delete_app(state, app_id):
         uid = _user_id(state)
-        return delete_app_fn(uid, app_id)
+        app_list, msg = delete_app_fn(uid, app_id)
+        all_apps = app_manager.list_by_user(uid)
+        app_choices = [_app_choice_str(a) for a in all_apps if _app_has_files(a)]
+        return app_list, msg, gr.update(choices=app_choices, value=None)
 
     def _search_apps_t2(state, keyword):
         uid = _user_id(state)
@@ -1061,16 +1160,21 @@ with gr.Blocks(title="专利审查智能体") as app:
 
     def _refresh_apps(state):
         uid = _user_id(state)
-        return load_app_list_fn(uid)
+        app_list = load_app_list_fn(uid)
+        all_apps = app_manager.list_by_user(uid)
+        app_choices = [_app_choice_str(a) for a in all_apps if _app_has_files(a)]
+        return app_list, gr.update(choices=app_choices, value=None)
 
     create_app_btn.click(
         fn=_create_app,
-        inputs=[user_state, app_title, app_applicant, app_file],
-        outputs=[app_create_msg, app_table],
+        inputs=[user_state, app_title, app_applicant,
+                file_claims, file_description, file_abstract,
+                file_drawings, file_request_form, file_exam_request],
+        outputs=[app_create_msg, app_table, patent_app_dropdown],
     )
-    delete_app_btn.click(fn=_delete_app, inputs=[user_state, app_delete_input], outputs=[app_table, app_msg])
+    delete_app_btn.click(fn=_delete_app, inputs=[user_state, app_delete_input], outputs=[app_table, app_msg, patent_app_dropdown])
     app_search_t2_btn.click(fn=_search_apps_t2, inputs=[user_state, app_search_t2_input], outputs=app_table)
-    refresh_app_btn.click(fn=_refresh_apps, inputs=[user_state], outputs=app_table)
+    refresh_app_btn.click(fn=_refresh_apps, inputs=[user_state], outputs=[app_table, patent_app_dropdown])
 
     # ---- Patent Examination (Tab 3) ----
     def _filter_patent_apps(keyword, state):
@@ -1081,7 +1185,7 @@ with gr.Blocks(title="专利审查智能体") as app:
             apps = app_manager.list_by_user(uid)
         else:
             apps = app_manager.search(uid, keyword.strip(), limit=100)
-        choices = [f"{a['app_id']} | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'}" for a in apps]
+        choices = [_app_choice_str(a) for a in apps if _app_has_files(a)]
         return gr.update(choices=choices, value=None)
 
     def _load_patent_app(app_choice, state):
@@ -1118,42 +1222,53 @@ with gr.Blocks(title="专利审查智能体") as app:
     async def _on_row_select(evt: gr.SelectData, state):
         uid = _user_id(state)
         if not uid:
-            yield gr.update(), gr.update(), "", "", gr.update(), ""
+            yield gr.update(), gr.update(), "", "", gr.update(), "", gr.update()
             return
         tasks = storage.list_tasks_by_user(uid, 100)
         row_idx = evt.index[0]
         col_idx = evt.index[1]
         if row_idx >= len(tasks):
-            yield gr.update(), gr.update(), "", "", gr.update(), ""
+            yield gr.update(), gr.update(), "", "", gr.update(), "", gr.update()
             return
         task_id = tasks[row_idx]["task_id"]
+        task_app_id = tasks[row_idx].get("app_id", "") or ""
         if col_idx == 7:
             configs = get_api_manager(uid).get_all()
             model_name = configs[0].name if configs else ""
             if not model_name:
-                yield gr.update(), gr.update(), "", task_id, gr.update(), "❌ 没有可用模型"
+                yield gr.update(), gr.update(), "", task_id, gr.update(), "❌ 没有可用模型", gr.update()
                 return
-            yield gr.update(), gr.update(), "", task_id, model_name, "🔄 已填充，点击下方「重新审查」按钮开始"
+            file_choices = []
+            file_values = []
+            if task_app_id:
+                file_set = app_manager.get_file_set(task_app_id)
+                file_choices = [(FILE_TYPE_DISPLAY.get(k, k), k) for k in file_set.available_types]
+                file_values = [k for k in file_set.available_types]
+            yield (
+                gr.update(), gr.update(), "", task_id, model_name,
+                "🔄 已填充，点击下方「重新审查」按钮开始",
+                gr.update(choices=file_choices, value=file_values),
+            )
         else:
             html_render, status = view_task(task_id)
-            yield html_render, status, task_id, task_id, gr.update(), ""
+            yield html_render, status, task_id, task_id, gr.update(), "", gr.update()
 
     refresh_history_btn.click(fn=_refresh_history, inputs=[user_state], outputs=history_table)
     delete_task_btn.click(fn=_delete_task, inputs=[user_state, task_id_to_delete], outputs=[history_table, history_msg])
     view_task_btn.click(fn=_view_task, inputs=task_id_view, outputs=[report_preview, history_status])
-    history_table.select(fn=_on_row_select, inputs=[user_state], outputs=[report_preview, history_status, task_id_view, retry_task_id, retry_model_dropdown, retry_msg])
+    history_table.select(fn=_on_row_select, inputs=[user_state], outputs=[report_preview, history_status, task_id_view, retry_task_id, retry_model_dropdown, retry_msg, retry_file_select])
 
-    async def _on_retry(task_id, model_name, state):
+    async def _on_retry(task_id, model_name, state, selected_types):
         uid = _user_id(state)
         if not uid:
             yield "请先登录", "", None, gr.update(), gr.update()
             return
-        async for val in retry_task_fn(task_id, model_name, uid):
+        async for val in retry_task_fn(task_id, model_name, uid, selected_types=selected_types):
             yield val
 
     retry_btn.click(
         fn=_on_retry,
-        inputs=[retry_task_id, retry_model_dropdown, user_state],
+        inputs=[retry_task_id, retry_model_dropdown, user_state, retry_file_select],
         outputs=[retry_msg, retry_live_output, retry_report_download, report_preview, retry_step_timeline],
         show_progress="hidden",
     )

@@ -84,21 +84,82 @@ class PatentParser:
             title=title,
         )
 
+    FILE_TYPE_FIELD_MAP = {
+        "claims": "claims",
+        "description": "description",
+        "abstract": "abstract",
+        "request_form": None,
+        "drawings": None,
+        "exam_request": None,
+    }
+
+    @classmethod
+    def parse_fileset(cls, files: dict[str, str]) -> PatentDocument:
+        if not files:
+            raise ValueError("No files provided for parse_fileset")
+
+        doc = PatentDocument(filename="")
+
+        for type_key, filepath in files.items():
+            if not os.path.exists(filepath):
+                continue
+            ext = os.path.splitext(filepath)[1].lower()
+            text = BaseParser.extract_text(filepath, ext)
+            name = os.path.basename(filepath)
+
+            if not doc.filename:
+                doc.filename = name
+
+            if type_key == "claims":
+                doc.claims = text
+                doc.raw_text += f"\n\n=== 权利要求书 ===\n\n{text}"
+            elif type_key == "description":
+                doc.description = text
+                doc.description_full = text
+                if not doc.title:
+                    first_line = text.split("\r")[0].strip()
+                    if first_line and len(first_line) > 2:
+                        doc.title = first_line
+                doc.raw_text += f"\n\n=== 说明书 ===\n\n{text}"
+            elif type_key == "abstract":
+                doc.abstract = text
+                doc.raw_text += f"\n\n=== 说明书摘要 ===\n\n{text}"
+            elif type_key == "request_form":
+                title = cls._extract_title(text)
+                if title:
+                    doc.title = title
+                doc.raw_text += f"\n\n=== 发明专利请求书 ===\n\n{text}"
+            elif type_key == "drawings":
+                doc.raw_text += f"\n\n=== 说明书附图 ===\n\n{text}"
+            elif type_key == "exam_request":
+                doc.raw_text += f"\n\n=== 实质审查请求书 ===\n\n{text}"
+
+        doc.raw_text = doc.raw_text.strip()
+
+        if not doc.title:
+            doc.title = cls._extract_title(doc.raw_text)
+        if not doc.claims and not doc.description and doc.raw_text.strip():
+            doc.description = doc.raw_text
+
+        return doc
+
     @staticmethod
     def _extract_title(text: str) -> str:
         patterns = [
-            r"(?:发明|实用新型)\s*(?:名称)?\s*[：:]\s*(.+?)(?:\n|$)",
-            r"（\d{2}）\s*(.+?)(?:\n|$)",
+            r"(?:发明|实用新型)\s*(?:名称)?\s*[：:]\s*(.+?)(?:[\n\r]|$)",
+            r"（\d{2}）\s*(.+?)(?:[\n\r]|$)",
         ]
         for pat in patterns:
             m = re.search(pat, text[:2000])
             if m:
                 return m.group(1).strip()
-        lines = [l.strip() for l in text.split("\n") if l.strip() and len(l.strip()) > 5]
+        lines = [l.strip() for l in re.split(r"[\n\r]+", text) if l.strip() and len(l.strip()) > 5]
         for line in lines[:50]:
+            if line.startswith("===") or line.startswith("---"):
+                continue
             if len(line) < 60 and not re.search(r"[＝=<>+\-*/]", line):
                 return line
-        first = next((l.strip() for l in text.split("\n") if l.strip()), "")
+        first = next((l.strip() for l in re.split(r"[\n\r]+", text) if l.strip()), "")
         return first[:80] if first else ""
 
     @staticmethod
