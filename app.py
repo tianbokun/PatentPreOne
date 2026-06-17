@@ -3,48 +3,25 @@ import os
 import tempfile
 import json
 import time
-import uuid
 import traceback
-import html
 from typing import Optional
 
 import gradio as gr
 
-from src.llm.client import LLMManager, LLMClient
-from src.llm.config_manager import APIConfigManager, APIConfig
+from src.llm.client import LLMManager
 from src.llm.provider_registry import ProviderRegistry
 from src.parser.patent_parser import PatentParser, PatentDocument, ReferenceDocument
-from src.rag.knowledge_base import KnowledgeBase
 from src.pipeline.orchestrator import PatentExamPipeline
 from src.pipeline.state import PipelineState
 from src.reporter.generator import generate_html_report, generate_markdown_report
-from src.storage.manager import TaskManager
-from src.storage.user_manager import UserManager
-from src.storage.app_manager import AppManager
 
-# Paths
-DB_PATH = os.path.join(
-    os.path.dirname(__file__), "data", "app.db"
-)
-APPS_DIR = os.path.join(
-    os.path.dirname(__file__), "data", "applications"
-)
-TASKS_DB_DIR = os.path.join(
-    os.path.dirname(__file__), "data", "tasks"
-)
-
-# Global instances
-knowledge_base = KnowledgeBase()
-
-# Try to load cached KB chunks (fast, no model download)
-try:
-    knowledge_base.build()
-except Exception as e:
-    print(f"KB init warning (lazy): {e}")
-
-storage = TaskManager()
-user_manager = UserManager(DB_PATH)
-app_manager = AppManager(DB_PATH, APPS_DIR)
+from app.settings import storage, user_manager, app_manager, _USER_CACHE, get_api_manager, ensure_api_configs
+from app.application.report_service import load_history, view_task, delete_task
+from app.application.api_config_service import list_configs as list_api_configs
+from app.application.api_config_service import add_config as add_api_config
+from app.application.api_config_service import remove_config as remove_api_config
+from app.application.api_config_service import update_config as update_api_config
+from app.application.api_config_service import test_connection, get_choices as get_api_choices
 
 # Mark orphaned running tasks as failed (server restart)
 try:
@@ -57,24 +34,6 @@ try:
             print(f"Startup: marked {len(rows)} orphaned running task(s) as failed")
 except Exception as e:
     print(f"Startup task cleanup error: {e}")
-
-_USER_CACHE: dict[str, dict] = {}  # user_id -> {user_id, username}
-
-
-def get_api_manager(user_id: str) -> APIConfigManager:
-    return APIConfigManager(user_id=user_id, db_path=DB_PATH)
-
-
-def _ensure_api_configs(user_id: str):
-    """Import legacy JSON configs on first access if DB is empty."""
-    mgr = get_api_manager(user_id)
-    if not mgr.get_all():
-        legacy = APIConfigManager()
-        for c in legacy.get_all():
-            try:
-                mgr.add(c)
-            except ValueError:
-                pass
 
 
 # ============================================================
@@ -231,8 +190,8 @@ def do_login(username: str, password: str, remember_me: bool):
         )
     _USER_CACHE[user["user_id"]] = user
     _ensure_api_configs(user["user_id"])
-    api_list = refresh_api_list_fn(user["user_id"])
-    history = load_history_fn(user["user_id"])
+    api_list = list_api_configs(user["user_id"])
+    history = load_history(user["user_id"])
     app_list = load_app_list_fn(user["user_id"])
     all_apps = app_manager.list_by_user(user["user_id"])
     app_choices = [f"{a['app_id']} | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'}" for a in all_apps]
@@ -294,8 +253,8 @@ def auto_login_fn(browser_data):
         token = user_manager.create_session(user["user_id"], days=365)
     _USER_CACHE[user["user_id"]] = {**user, "_session_token": token}
     _ensure_api_configs(user["user_id"])
-    api_list = refresh_api_list_fn(user["user_id"])
-    history = load_history_fn(user["user_id"])
+    api_list = list_api_configs(user["user_id"])
+    history = load_history(user["user_id"])
     app_list = load_app_list_fn(user["user_id"])
     all_apps = app_manager.list_by_user(user["user_id"])
     app_choices = [f"{a['app_id']} | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'}" for a in all_apps]
@@ -307,85 +266,6 @@ def auto_login_fn(browser_data):
         user,
         {"is_logged_in": True, "token": token, "username": user["username"]},
     )
-
-
-# ============================================================
-# Tab 1: API 管理
-# ============================================================
-def refresh_api_list_fn(user_id: str) -> list[list]:
-    mgr = get_api_manager(user_id)
-    configs = mgr.get_all()
-    rows = []
-    for c in configs:
-        status = "✓ 可用" if c.is_active else "✗ 禁用"
-        rows.append([c.name, c.base_url, c.model, status])
-    return rows
-
-
-def add_api_config_fn(user_id: str, name, base_url, api_key, model, model_fallback):
-    mgr = get_api_manager(user_id)
-    model_name = model if model and model != "(无可用模型)" else model_fallback
-    if not name or not base_url or not api_key or not model_name:
-        return "请填写所有字段", refresh_api_list_fn(user_id)
-    try:
-        mgr.add(APIConfig(name=name, base_url=base_url, api_key=api_key, model=model_name))
-        return f"✅ 已添加: {name}", refresh_api_list_fn(user_id)
-    except ValueError as e:
-        return f"❌ {e}", refresh_api_list_fn(user_id)
-
-
-def remove_api_config_fn(user_id: str, name):
-    mgr = get_api_manager(user_id)
-    mgr.remove(name)
-    return refresh_api_list_fn(user_id)
-
-
-def update_api_config_fn(user_id: str, name: str, new_model: str):
-    mgr = get_api_manager(user_id)
-    config = mgr.get_by_name(name)
-    if not config:
-        return "❌ 未找到配置", refresh_api_list_fn(user_id)
-    if not new_model:
-        return "❌ 请输入新模型名称", refresh_api_list_fn(user_id)
-    updated = APIConfig(
-        name=config.name, base_url=config.base_url, api_key=config.api_key,
-        model=new_model, is_active=config.is_active, timeout=config.timeout,
-    )
-    mgr.update(name, updated)
-    return f"✅ 已更新: {name} → 模型 {new_model}", refresh_api_list_fn(user_id)
-
-
-async def test_and_fetch_models(name, base_url, api_key):
-    if not name or not base_url or not api_key:
-        return "请填写名称、Base URL 和 API Key", [], gr.update(visible=False), gr.update(visible=True, value="")
-
-    config = APIConfig(name=name, base_url=base_url, api_key=api_key, model="test")
-    try:
-        result, models = await LLMClient.test_and_fetch_models(config)
-        if models:
-            models.sort()
-            msg = f"✅ 连接成功！可用模型 ({len(models)} 个)：请从下拉列表选择"
-            return (
-                msg,
-                models,
-                gr.update(choices=models, value=models[0], interactive=True, visible=True),
-                gr.update(visible=False),
-            )
-        else:
-            msg = f"✅ 连接成功: {result}\n⚠️ 该 API 不支持自动获取模型列表，请在下方手动输入模型名称"
-            return (
-                msg,
-                [],
-                gr.update(visible=False),
-                gr.update(visible=True, value=""),
-            )
-    except Exception as e:
-        return (
-            f"❌ 连接失败: {str(e)}",
-            [],
-            gr.update(visible=False),
-            gr.update(visible=True, value=""),
-        )
 
 
 # ============================================================
@@ -480,148 +360,6 @@ def get_app_search_choices(user_id: str) -> list[str]:
     apps = app_manager.list_by_user(user_id, limit=50)
     return [f"{a['app_id']} | {a['patent_title'] or '无标题'} | {a['applicant_name'] or '-'}" for a in apps]
 
-
-# ============================================================
-# Tab 3 / Tab 4 helpers (reports / history)
-
-def load_history_fn(user_id: str) -> list[list]:
-    tasks = storage.list_tasks_by_user(user_id, 100)
-    rows = []
-    for t in tasks:
-        results = json.loads(t["results_json"]) if t["results_json"] else []
-        summary = TaskManager.summarize_results(results) if results else ""
-        refs_data = json.loads(t.get("references_json") or "[]")
-        ref_summary = f"{len(refs_data)}份" if refs_data else "无"
-        rows.append([
-            t["task_id"],
-            t["patent_name"],
-            t["model_name"],
-            t["created_at"],
-            t["completed_at"],
-            {"running": "⏳ 进行中", "completed": "✅ 完成", "failed": "❌ 失败"}.get(t["status"], t["status"]),
-            summary,
-            "🔄",
-            ref_summary,
-        ])
-    return rows
-
-
-def view_task_fn(task_id: str) -> tuple[str, str]:
-    task = storage.get_task(task_id)
-    if task is None:
-        return "<p style='color:red;'>任务不存在</p>", "❌ 任务不存在"
-
-    status_map = {"running": "⏳ 进行中", "completed": "✅ 完成", "failed": "❌ 失败"}
-    status_icon = status_map.get(task["status"], task["status"])
-
-    # References
-    refs_data = json.loads(task.get("references_json") or "[]")
-    refs_lines = []
-    for r in refs_data:
-        flags = []
-        if r.get("for_novelty"):
-            flags.append("新颖性")
-        if r.get("for_inventive"):
-            flags.append("创造性")
-        flag_str = f" ({', '.join(flags)})" if flags else ""
-        refs_lines.append(f"<li>{html.escape(r.get('filename', '-'))}{flag_str}</li>")
-    refs_html = f"""<tr><td style="padding:4px 8px;font-weight:bold;color:#555;">对比文件</td><td>{'无' if not refs_lines else f'<ul style="margin:4px 0;padding-left:20px;">{"".join(refs_lines)}</ul>'}</td></tr>"""
-
-    # Input Info
-    input_html = f"""
-    <div style="border:1px solid #d0d0d0;border-radius:8px;padding:16px;margin-bottom:16px;background:#fafafa;">
-        <h4 style="margin:0 0 12px 0;">📋 输入信息</h4>
-        <table style="width:100%;border-collapse:collapse;font-size:14px;">
-            <tr><td style="padding:4px 8px;font-weight:bold;width:120px;color:#555;">专利名称</td><td>{task['patent_name'] or '-'}</td></tr>
-            <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">文件名</td><td>{task['patent_filename'] or '-'}</td></tr>
-            <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">模型</td><td>{task['model_name'] or '-'}</td></tr>
-            <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">开始时间</td><td>{task['created_at'] or '-'}</td></tr>
-            <tr><td style="padding:4px 8px;font-weight:bold;color:#555;">完成时间</td><td>{task['completed_at'] or '进行中...'}</td></tr>
-            {refs_html}
-        </table>
-    </div>
-    """
-
-    # Process Info
-    live = (task.get("live_output") or "").strip()
-    if live:
-        escaped = html.escape(live)
-        process_html = f"""
-        <div style="border:1px solid #d0d0d0;border-radius:8px;padding:16px;margin-bottom:16px;background:#fafafa;">
-            <h4 style="margin:0 0 12px 0;">🔄 过程信息</h4>
-            <pre style="background:#f0f0f0;padding:12px;border-radius:4px;max-height:400px;overflow:auto;white-space:pre-wrap;font-size:13px;line-height:1.5;margin:0;">{escaped}</pre>
-        </div>
-        """
-    else:
-        hint = "⏳ 审查进行中，尚无过程记录" if task["status"] == "running" else "无过程记录"
-        process_html = f"""
-        <div style="border:1px solid #d0d0d0;border-radius:8px;padding:16px;margin-bottom:16px;background:#fafafa;">
-            <h4 style="margin:0 0 12px 0;">🔄 过程信息</h4>
-            <p style="color:gray;margin:0;">{hint}</p>
-        </div>
-        """
-
-    # Result Info
-    if task["status"] == "completed":
-        results = json.loads(task["results_json"]) if task["results_json"] else []
-        count_total = len(results)
-        count_pass = sum(1 for r in results if r.get("passed"))
-        count_fail = count_total - count_pass
-        summary_line = f"共计 {count_total} 项审查 | ✅ 通过 {count_pass} | ❌ 不通过 {count_fail}"
-        report_content = storage.get_report_html(task_id)
-        result_html = f"""
-        <div style="border:1px solid #c3e6cb;border-radius:8px;padding:16px;margin-bottom:16px;background:#f6fff6;">
-            <h4 style="margin:0 0 12px 0;color:#155724;">✅ 结果信息</h4>
-            <p style="margin:0 0 8px 0;font-weight:bold;">{summary_line}</p>
-            <div style="border-top:1px solid #c3e6cb;padding-top:12px;">
-                {report_content}
-            </div>
-        </div>
-        """
-    elif task["status"] == "failed":
-        error = html.escape(task.get("error_message") or "未知错误")
-        result_html = f"""
-        <div style="border:1px solid #f5c6cb;border-radius:8px;padding:16px;margin-bottom:16px;background:#fff6f6;">
-            <h4 style="margin:0 0 12px 0;color:#721c24;">❌ 结果信息</h4>
-            <pre style="background:#ffe8e8;padding:12px;border-radius:4px;white-space:pre-wrap;color:#721c24;font-size:13px;margin:0;overflow:auto;">{error}</pre>
-        </div>
-        """
-    else:
-        result_html = """
-        <div style="border:1px solid #ffeeba;border-radius:8px;padding:16px;margin-bottom:16px;background:#fffef5;">
-            <h4 style="margin:0 0 12px 0;color:#856404;">⏳ 结果信息</h4>
-            <p style="margin:0;color:#856404;">审查正在进行中，请稍后刷新查看。</p>
-        </div>
-        """
-
-    full_html = f"""
-    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:960px;margin:0 auto;">
-        {input_html}
-        {process_html}
-        {result_html}
-    </div>
-    """
-    return full_html, status_icon
-
-
-def on_row_select_fn(evt: gr.SelectData, user_id: str):
-    tasks = storage.list_tasks_by_user(user_id, 100)
-    row_idx = evt.index[0]
-    if row_idx < len(tasks):
-        task_id = tasks[row_idx]["task_id"]
-        html_render, status = view_task_fn(task_id)
-        return html_render, status, task_id
-    return "<p style='color:red;'>无效选择</p>", "❌ 无效选择", ""
-
-
-def delete_task_handler_fn(user_id: str, task_id: str) -> tuple[list[list], str]:
-    if not task_id:
-        return load_history_fn(user_id), "请输入任务 ID"
-    task = storage.get_task(task_id)
-    if task and task.get("user_id", "") not in ("", user_id):
-        return load_history_fn(user_id), "❌ 无权删除此任务"
-    storage.delete_task(task_id)
-    return load_history_fn(user_id), f"✅ 已删除: {task_id}"
 
 # ============================================================
 # Examination session
@@ -1183,19 +921,19 @@ with gr.Blocks(title="专利审查智能体") as app:
     # ---- API Management (Tab 1) ----
     def _refresh_api(state):
         uid = _user_id(state)
-        return refresh_api_list_fn(uid)
+        return list_api_configs(uid)
 
     def _add_api(state, name, url, key, model, fallback):
         uid = _user_id(state)
-        return add_api_config_fn(uid, name, url, key, model, fallback)
+        return add_api_config(uid, name, url, key, model, fallback)
 
     def _remove_api(state, name):
         uid = _user_id(state)
-        return remove_api_config_fn(uid, name)
+        return remove_api_config(uid, name)
 
     def _edit_api(state, name, new_model):
         uid = _user_id(state)
-        return update_api_config_fn(uid, name, new_model)
+        return update_api_config(uid, name, new_model)
 
     def _refresh_model_selector(state):
         try:
@@ -1261,10 +999,25 @@ with gr.Blocks(title="专利审查智能体") as app:
     ).then(
         fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
     )
+    async def _test_and_fetch(name, url, key):
+        msg, models = await test_connection(name, url, key)
+        if models:
+            return (
+                msg,
+                gr.update(choices=models, value=models[0], interactive=True, visible=True),
+                gr.update(visible=False),
+            )
+        else:
+            return (
+                msg,
+                gr.update(visible=False),
+                gr.update(visible=True, value=""),
+            )
+
     test_fetch_btn.click(
-        fn=lambda n, u, k: asyncio.run(test_and_fetch_models(n, u, k)),
+        fn=_test_and_fetch,
         inputs=[api_name, api_url, api_key],
-        outputs=[test_result, api_model_dropdown, api_model_dropdown, api_model_fallback],
+        outputs=[test_result, api_model_dropdown, api_model_fallback],
     )
 
     # ---- System Provider Status ----
@@ -1353,14 +1106,14 @@ with gr.Blocks(title="专利审查智能体") as app:
     # ---- Reports (Tab 4) ----
     def _refresh_history(state):
         uid = _user_id(state)
-        return load_history_fn(uid)
+        return load_history(uid)
 
     def _delete_task(state, task_id):
         uid = _user_id(state)
-        return delete_task_handler_fn(uid, task_id)
+        return delete_task(uid, task_id)
 
     def _view_task(task_id):
-        return view_task_fn(task_id)
+        return view_task(task_id)
 
     async def _on_row_select(evt: gr.SelectData, state):
         uid = _user_id(state)
@@ -1382,7 +1135,7 @@ with gr.Blocks(title="专利审查智能体") as app:
                 return
             yield gr.update(), gr.update(), "", task_id, model_name, "🔄 已填充，点击下方「重新审查」按钮开始"
         else:
-            html_render, status = view_task_fn(task_id)
+            html_render, status = view_task(task_id)
             yield html_render, status, task_id, task_id, gr.update(), ""
 
     refresh_history_btn.click(fn=_refresh_history, inputs=[user_state], outputs=history_table)
