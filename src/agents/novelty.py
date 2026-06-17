@@ -1,6 +1,6 @@
 from typing import Optional
 from src.agents.base_agent import BaseExaminerAgent
-from src.pipeline.state import PipelineState
+from src.pipeline.state import PipelineState, ExamResult
 from src.parser.patent_parser import PatentDocument, ReferenceDocument
 
 
@@ -9,6 +9,12 @@ class NoveltyAgent(BaseExaminerAgent):
     article = "专利法第22条第2款"
     examination_scope = "权利要求书"
     prompt_file = "05_novelty.txt"
+
+    def parse_response(self, response: str) -> ExamResult:
+        aggregated, per_claim = self._parse_claim_json(response, self.article, self.examination_scope)
+        if per_claim:
+            return aggregated
+        return super().parse_response(response)
 
     def get_references_for_agent(
         self, references: list[ReferenceDocument]

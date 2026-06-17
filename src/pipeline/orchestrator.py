@@ -113,10 +113,15 @@ class PatentExamPipeline:
             if self.on_progress:
                 self.on_progress(name, 100)
 
-            if name == "新颖性" and result.status == "违规":
-                state.inventive_step.status = "跳过"
-                state.inventive_step.reason = "新颖性不通过，无需评价创造性"
-                break
+            if name == "新颖性":
+                violating = result.violating_claims
+                total_claims = len(result.per_claim_results)
+                if result.status == "违规" and total_claims > 0 and len(violating) < total_claims:
+                    pass
+                elif result.status == "违规":
+                    state.inventive_step.status = "跳过"
+                    state.inventive_step.reason = "全部权利要求不具备新颖性，无需评价创造性"
+                    break
 
         # RiskRadar aggregation
         radar = RiskRadar()

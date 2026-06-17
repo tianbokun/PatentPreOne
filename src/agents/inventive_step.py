@@ -1,6 +1,6 @@
 from typing import Optional
 from src.agents.base_agent import BaseExaminerAgent
-from src.pipeline.state import PipelineState
+from src.pipeline.state import PipelineState, ExamResult
 from src.parser.patent_parser import PatentDocument, ReferenceDocument
 
 
@@ -9,6 +9,12 @@ class InventiveStepAgent(BaseExaminerAgent):
     article = "专利法第22条第3款"
     examination_scope = "权利要求书（结合说明书）"
     prompt_file = "06_inventive_step.txt"
+
+    def parse_response(self, response: str) -> ExamResult:
+        aggregated, per_claim = self._parse_claim_json(response, self.article, self.examination_scope)
+        if per_claim:
+            return aggregated
+        return super().parse_response(response)
 
     def get_references_for_agent(
         self, references: list[ReferenceDocument]
@@ -21,6 +27,17 @@ class InventiveStepAgent(BaseExaminerAgent):
         references: list[ReferenceDocument],
         state: PipelineState,
     ) -> str:
+        novelty_skip = ""
+        if state and state.novelty and state.novelty.per_claim_results:
+            violating = state.novelty.violating_claims
+            if violating:
+                novelty_skip = (
+                    f"\n\n### 跳过权利要求\n"
+                    f"以下权利要求已被新颖性审查认定为不具备新颖性，"
+                    f"请跳过其创造性评价（直接输出 status=\"跳过\"）：\n"
+                    + "\n".join(f"- {v}" for v in violating)
+                )
+
         return f"""请审查以下专利申请是否具备创造性。
 
 发明名称: {patent.title}
@@ -31,7 +48,7 @@ class InventiveStepAgent(BaseExaminerAgent):
 说明书（含技术问题、有益效果）:
 {patent.description}
 
-对比文件已提供。请严格按照三步法进行分析。
+对比文件已提供。请严格按照三步法进行分析。{novelty_skip}
 
 ### 三步法分析要求：
 

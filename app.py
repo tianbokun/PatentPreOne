@@ -17,7 +17,7 @@ from src.reporter.generator import generate_html_report, generate_markdown_repor
 
 from src.domain import ApplicationFileSet, FILE_TYPE_DEFINITIONS, FILE_TYPE_KEYS, FILE_TYPE_DISPLAY
 
-from app.settings import storage, user_manager, app_manager, _USER_CACHE, get_api_manager, ensure_api_configs
+from app.settings import storage, user_manager, app_manager, knowledge_base, _USER_CACHE, get_api_manager, ensure_api_configs
 from app.application.report_service import load_history, view_task, delete_task
 from app.application.api_config_service import list_configs as list_api_configs
 from app.application.api_config_service import add_config as add_api_config

@@ -11,10 +11,23 @@ PROMPT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "config", "prom
 
 
 @dataclass
+class Claim:
+    number: int
+    text: str
+    type: str = ""  # "independent" or "dependent"
+    depends_on: list[int] = field(default_factory=list)
+
+    @property
+    def key(self) -> str:
+        return f"claim_{self.number}"
+
+
+@dataclass
 class ParsedClaims:
     technical_field: str = ""
     independent_claims: list[str] = field(default_factory=list)
     dependent_claims: list[str] = field(default_factory=list)
+    claims: list[Claim] = field(default_factory=list)
     technical_features: list[str] = field(default_factory=list)
     terminology: dict[str, str] = field(default_factory=dict)
 
@@ -23,19 +36,46 @@ class ParsedClaims:
             "technical_field": self.technical_field,
             "independent_claims": self.independent_claims,
             "dependent_claims": self.dependent_claims,
+            "claims": [{"number": c.number, "text": c.text, "type": c.type, "depends_on": c.depends_on} for c in self.claims],
             "technical_features": self.technical_features,
             "terminology": self.terminology,
         }
 
     @classmethod
     def from_dict(cls, d: dict) -> "ParsedClaims":
-        return cls(
+        claims = []
+        raw_claims = d.get("claims", [])
+        if raw_claims:
+            for c in raw_claims:
+                if isinstance(c, dict):
+                    claims.append(Claim(
+                        number=c.get("number", 0),
+                        text=c.get("text", ""),
+                        type=c.get("type", ""),
+                        depends_on=c.get("depends_on", []),
+                    ))
+        result = cls(
             technical_field=d.get("technical_field", ""),
             independent_claims=d.get("independent_claims", []),
             dependent_claims=d.get("dependent_claims", []),
+            claims=claims,
             technical_features=d.get("technical_features", []),
             terminology=d.get("terminology", {}),
         )
+        if not claims and result.independent_claims:
+            result.claims = cls._legacy_claims(result.independent_claims, result.dependent_claims)
+        return result
+
+    @staticmethod
+    def _legacy_claims(independent: list[str], dependent: list[str]) -> list[Claim]:
+        claims: list[Claim] = []
+        for i, text in enumerate(independent):
+            n = i + 1
+            claims.append(Claim(number=n, text=text, type="independent"))
+        for i, text in enumerate(dependent):
+            n = len(independent) + i + 1
+            claims.append(Claim(number=n, text=text, type="dependent"))
+        return claims
 
 
 class ClaimParserAgent:

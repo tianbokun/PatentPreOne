@@ -68,18 +68,51 @@ class BaseExaminerAgent:
                 examination_scope=self.examination_scope,
             )
         except (json.JSONDecodeError, Exception):
-            status = "存疑"
-            if "合规" in response:
-                status = "合规"
-            elif "违规" in response:
-                status = "违规"
-            return ExamResult(
-                article=self.article,
-                status=status,
-                reason=response[:500],
-                confidence=0.3,
-                examination_scope=self.examination_scope,
-            )
+            return self._parse_response_fallback(response)
+
+    def _parse_response_fallback(self, response: str) -> ExamResult:
+        status = "存疑"
+        if "合规" in response:
+            status = "合规"
+        elif "违规" in response:
+            status = "违规"
+        return ExamResult(
+            article=self.article,
+            status=status,
+            reason=response[:500],
+            confidence=0.3,
+            examination_scope=self.examination_scope,
+        )
+
+    @staticmethod
+    def _parse_claim_json(response: str, article: str = "", scope: str = "") -> tuple[ExamResult, dict[str, ExamResult]]:
+        try:
+            cleaned = response.strip()
+            if cleaned.startswith("```"):
+                cleaned = cleaned.split("\n", 1)[1]
+                cleaned = cleaned.rsplit("\n", 1)[0]
+                cleaned = cleaned.strip()
+                if cleaned.endswith("```"):
+                    cleaned = cleaned[:-3]
+            data = json.loads(cleaned)
+            per_claim_data = data.get("per_claim", {})
+            per_claim_results: dict[str, ExamResult] = {}
+            for claim_key, cd in per_claim_data.items():
+                if isinstance(cd, dict):
+                    per_claim_results[claim_key] = ExamResult(
+                        status=cd.get("status", "存疑"),
+                        reason=cd.get("reason", ""),
+                        confidence=cd.get("confidence", 0.5),
+                        suggestions=cd.get("suggestions", []),
+                        cited_section=cd.get("cited_section", ""),
+                        cited_example=cd.get("cited_example", ""),
+                    )
+            if per_claim_results:
+                aggregated = ExamResult.aggregate_from_claims(per_claim_results, article=article, examination_scope=scope)
+                return aggregated, per_claim_results
+        except (json.JSONDecodeError, Exception):
+            pass
+        return ExamResult(article=article, status="存疑", examination_scope=scope), {}
 
     def get_references_for_agent(
         self, references: list[ReferenceDocument]
