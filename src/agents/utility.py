@@ -14,6 +14,7 @@ class UtilityAgent(BaseExaminerAgent):
         patent: PatentDocument,
         references: list[ReferenceDocument],
         state: PipelineState,
+        **kwargs,
     ) -> str:
         compressed = state.compressed_description or patent.description_full
         return f"""请审查以下专利申请是否具备实用性。

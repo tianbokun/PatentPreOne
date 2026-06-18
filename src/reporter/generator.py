@@ -20,6 +20,34 @@ STATUS_COLOR = {
 }
 
 
+def _render_per_claim_html(per_claim_results: dict) -> str:
+    items = "".join(
+        f"""<tr><td style="font-weight:bold;white-space:nowrap;width:1%;">{k}</td>
+        <td style="width:1%;white-space:nowrap;"><span class="status-badge" style="background-color:{STATUS_COLOR.get(v['status'],'gray')}20;color:{STATUS_COLOR.get(v['status'],'gray')};border:1px solid {STATUS_COLOR.get(v['status'],'gray')};font-size:12px;padding:2px 8px;">{STATUS_EMOJI.get(v['status'],'❓')} {v['status']}</span></td>
+        <td style="word-break:break-word;white-space:pre-wrap;overflow:visible;text-overflow:clip;">{v['reason']}</td>
+        <td style="text-align:center;width:1%;white-space:nowrap;">{int(v['confidence']*100)}%</td></tr>"""
+        for k, v in per_claim_results.items()
+    )
+    return f"""<details class="per-claim-details" style="margin-top:12px;padding-top:12px;border-top:1px dashed #ddd;">
+    <summary style="cursor:pointer;font-weight:bold;color:#555;font-size:14px;">📋 逐权利要求详情（{len(per_claim_results)}项）</summary>
+    <table class="per-claim-table" style="width:100%;border-collapse:collapse;margin-top:8px;font-size:13px;">
+        <tr style="background:#f5f5f5;"><th style="padding:6px 8px;text-align:left;border-bottom:2px solid #ddd;">权利要求</th><th style="padding:6px 8px;text-align:left;border-bottom:2px solid #ddd;">结论</th><th style="padding:6px 8px;text-align:left;border-bottom:2px solid #ddd;">理由</th><th style="padding:6px 8px;text-align:center;border-bottom:2px solid #ddd;width:60px;">可信度</th></tr>
+        {items}
+    </table>
+</details>"""
+
+
+def _render_per_claim_markdown(per_claim_results: dict) -> list[str]:
+    lines = [f"\n### 📋 逐权利要求详情（{len(per_claim_results)}项）\n"]
+    for k, v in per_claim_results.items():
+        p_emoji = STATUS_EMOJI.get(v["status"], "❓")
+        lines.append(f"**{k}** {p_emoji} {v['status']}")
+        lines.append(f"  - 理由: {v['reason']}")
+        lines.append(f"  - 可信度: {int(v['confidence']*100)}%")
+        lines.append("")
+    return lines
+
+
 def generate_html_report(state: PipelineState) -> str:
     results = state.to_report_dict()
 
@@ -47,22 +75,7 @@ def generate_html_report(state: PipelineState) -> str:
 
         scope_html = f'<p><strong>审查范围:</strong> {r["examination_scope"]}</p>' if r.get("examination_scope") else ""
 
-        per_claim_html = ""
-        if r.get("per_claim_results"):
-            items = "".join(
-                f"""<tr><td style="font-weight:bold;">{k}</td>
-                <td><span class="status-badge" style="background-color:{STATUS_COLOR.get(v['status'],'gray')}20;color:{STATUS_COLOR.get(v['status'],'gray')};border:1px solid {STATUS_COLOR.get(v['status'],'gray')};font-size:12px;padding:2px 8px;">{STATUS_EMOJI.get(v['status'],'❓')} {v['status']}</span></td>
-                <td style="font-size:13px;">{v['reason'][:150]}{'...' if len(v['reason'])>150 else ''}</td>
-                <td style="text-align:center;">{int(v['confidence']*100)}%</td></tr>"""
-                for k, v in r["per_claim_results"].items()
-            )
-            per_claim_html = f"""<details class="per-claim-details" style="margin-top:12px;padding-top:12px;border-top:1px dashed #ddd;">
-                <summary style="cursor:pointer;font-weight:bold;color:#555;font-size:14px;">📋 逐权利要求详情（{len(r['per_claim_results'])}项）</summary>
-                <table style="width:100%;border-collapse:collapse;margin-top:8px;font-size:13px;">
-                    <tr style="background:#f5f5f5;"><th style="padding:6px 8px;text-align:left;border-bottom:2px solid #ddd;">权利要求</th><th style="padding:6px 8px;text-align:left;border-bottom:2px solid #ddd;">结论</th><th style="padding:6px 8px;text-align:left;border-bottom:2px solid #ddd;">理由</th><th style="padding:6px 8px;text-align:center;border-bottom:2px solid #ddd;">可信度</th></tr>
-                    {items}
-                </table>
-            </details>"""
+        per_claim_html = _render_per_claim_html(r["per_claim_results"]) if r.get("per_claim_results") else ""
 
         rows += f"""
         <div class="result-card status-{r['status']}">
@@ -118,7 +131,8 @@ def generate_html_report(state: PipelineState) -> str:
 <meta charset="UTF-8">
 <title>专利审查报告</title>
 <style>
-    body {{ font-family: -apple-system, 'Microsoft YaHei', sans-serif; max-width: 900px; margin: 0 auto; padding: 20px; background: #f5f5f5; }}
+    body {{ font-family: -apple-system, 'Microsoft YaHei', sans-serif; margin: 0; background: #f5f5f5; }}
+    .report-container {{ max-width: 900px; margin: 0 auto; padding: 20px; min-height: 100vh; }}
     h1 {{ color: #333; border-bottom: 2px solid #1a73e8; padding-bottom: 10px; }}
     h2 {{ color: #333; margin: 0 0 12px 0; }}
     .header {{ background: white; border-radius: 8px; padding: 20px; margin-bottom: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }}
@@ -148,9 +162,11 @@ def generate_html_report(state: PipelineState) -> str:
     li {{ margin: 3px 0; color: #555; }}
     strong {{ color: #222; }}
     .suggestions {{ margin-top: 8px; padding-top: 8px; border-top: 1px solid #e0e0e0; }}
+    .per-claim-table td {{ word-break: break-word; white-space: pre-wrap; overflow: visible; vertical-align: top; }}
 </style>
 </head>
 <body>
+    <div class="report-container">
     <h1>🧾 专利审查报告</h1>
     <div class="header">
         <p><strong>专利名称:</strong> {results['patent_title'] or '未知'}</p>
@@ -159,6 +175,7 @@ def generate_html_report(state: PipelineState) -> str:
     </div>
     {radar_html}
     {rows}
+    </div>
 </body>
 </html>"""
     return html
@@ -215,13 +232,7 @@ def generate_markdown_report(state: PipelineState) -> str:
             for s in result["suggestions"]:
                 lines.append(f"  - {s}")
         if result.get("per_claim_results"):
-            lines.append(f"\n### 📋 逐权利要求详情\n")
-            lines.append("| 权利要求 | 结论 | 理由 | 可信度 |")
-            lines.append("|---------|------|------|--------|")
-            for k, v in result["per_claim_results"].items():
-                p_emoji = STATUS_EMOJI.get(v["status"], "❓")
-                reason_trunc = v["reason"][:120] + ("..." if len(v["reason"]) > 120 else "")
-                lines.append(f"| {k} | {p_emoji} {v['status']} | {reason_trunc} | {int(v['confidence']*100)}% |")
+            lines.extend(_render_per_claim_markdown(result["per_claim_results"]))
         lines.append("")
 
     return "\n".join(lines)

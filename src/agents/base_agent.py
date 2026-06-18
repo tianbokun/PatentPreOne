@@ -43,6 +43,7 @@ class BaseExaminerAgent:
         patent: PatentDocument,
         references: list[ReferenceDocument],
         state: PipelineState,
+        **kwargs,
     ) -> str:
         raise NotImplementedError
 
@@ -152,6 +153,7 @@ class BaseExaminerAgent:
         references: list[ReferenceDocument],
         state: PipelineState,
         force_json: bool = False,
+        claim_keys: Optional[list[str]] = None,
     ) -> list[dict]:
         system_prompt = self.load_system_prompt()
 
@@ -160,7 +162,7 @@ class BaseExaminerAgent:
                 "你必须严格输出JSON格式，不要包含任何其他文字。\n" + system_prompt
             )
 
-        user_message = self.build_user_message(patent, references, state)
+        user_message = self.build_user_message(patent, references, state, claim_keys=claim_keys)
 
         refs_for_agent = self.get_references_for_agent(references)
         ref_text = ""
@@ -201,6 +203,93 @@ class BaseExaminerAgent:
 请严格按照JSON格式输出审查结果。""",
             },
         ]
+
+    def _get_filtered_claims_text(
+        self,
+        patent: PatentDocument,
+        state: PipelineState,
+        claim_keys: Optional[list[str]] = None,
+    ) -> str:
+        if state and state.parsed_claims and state.parsed_claims.claims:
+            claims = state.parsed_claims.claims
+            if claim_keys is not None:
+                claim_set = set(claim_keys)
+                claims = [c for c in claims if c.key in claim_set]
+            return "\n\n".join(
+                f"{c.key} ({c.type}): {c.text}" for c in claims
+            )
+        return patent.claims or ""
+
+    async def _examine_claims_batched(
+        self,
+        patent: PatentDocument,
+        references: list[ReferenceDocument],
+        state: PipelineState,
+        model_name: Optional[str] = None,
+        on_token: Optional[Callable[[str], None]] = None,
+        batch_size: int = 3,
+        claim_keys: Optional[list[str]] = None,
+    ) -> ExamResult:
+        if not state or not state.parsed_claims or not state.parsed_claims.claims:
+            raise ValueError("No parsed claims available for batch processing")
+
+        if claim_keys is None:
+            claim_keys = [c.key for c in state.parsed_claims.claims]
+        batches = [
+            claim_keys[i : i + batch_size]
+            for i in range(0, len(claim_keys), batch_size)
+        ]
+
+        all_per_claim: dict[str, ExamResult] = {}
+
+        for batch_keys in batches:
+            for attempt in range(2):
+                try:
+                    messages = self._build_messages(
+                        patent,
+                        references,
+                        state,
+                        force_json=(attempt > 0),
+                        claim_keys=batch_keys,
+                    )
+                    response = await self.llm.chat_stream(
+                        messages=messages,
+                        model_name=model_name,
+                        on_token=on_token,
+                        temperature=0.2,
+                    )
+                    _, per_claim = self._parse_claim_json(
+                        response, self.article, self.examination_scope
+                    )
+                    if per_claim:
+                        all_per_claim.update(per_claim)
+                        break
+                except Exception:
+                    if attempt == 0:
+                        continue
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        "%s: batch %s failed, skipping",
+                        self.agent_name,
+                        batch_keys,
+                    )
+
+        if not all_per_claim:
+            return ExamResult(
+                article=self.article,
+                status="存疑",
+                reason="所有批次的审查均失败",
+                confidence=0.0,
+                examination_scope=self.examination_scope,
+            )
+
+        aggregated = ExamResult.aggregate_from_claims(
+            all_per_claim,
+            article=self.article,
+            examination_scope=self.examination_scope,
+        )
+        return aggregated
 
     async def examine(
         self,

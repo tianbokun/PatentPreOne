@@ -14,6 +14,7 @@ class SufficiencyAgent(BaseExaminerAgent):
         patent: PatentDocument,
         references: list[ReferenceDocument],
         state: PipelineState,
+        **kwargs,
     ) -> str:
         compressed = state.compressed_description or patent.description_full
         return f"""请审查以下专利申请的说明书是否满足充分公开的要求。

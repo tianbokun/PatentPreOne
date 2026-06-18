@@ -31,6 +31,18 @@ class ExamResult:
         return [k for k, v in self.per_claim_results.items() if v.status == "跳过"]
 
     @staticmethod
+    def _examination_labels(article: str) -> tuple[str, str, str]:
+        if "第2款" in article:
+            return "不具备新颖性", "新颖性存疑", "全部权利要求具备新颖性"
+        if "第3款" in article:
+            return "不具备创造性", "创造性存疑", "全部权利要求具备创造性"
+        if "第1款" in article or "第4款" in article:
+            return "不符合要求", "存疑", "全部权利要求符合要求"
+        if "第3款" in article and "第26条" in article:
+            return "公开不充分", "公开充分性存疑", "全部权利要求充分公开"
+        return "不符合要求", "存疑", "全部权利要求符合要求"
+
+    @staticmethod
     def aggregate_from_claims(
         per_claim: dict[str, 'ExamResult'],
         article: str = "",
@@ -51,15 +63,22 @@ class ExamResult:
         else:
             status = "存疑"
         confidence = sum(v.confidence for v in per_claim.values()) / max(len(per_claim), 1)
+        violations, doubtfuls, compliant = [], [], []
+        for k, v in per_claim.items():
+            if v.status == "违规":
+                violations.append(k)
+            elif v.status == "存疑":
+                doubtfuls.append(k)
+            elif v.status == "合规":
+                compliant.append(k)
+        v_label, d_label, c_label = ExamResult._examination_labels(article)
         reasons = []
-        if any(v.status == "违规" for v in per_claim.values()):
-            violators = [k for k, v in per_claim.items() if v.status == "违规"]
-            reasons.append(f"以下权利要求不具备新颖性: {', '.join(violators)}")
-        if any(v.status == "存疑" for v in per_claim.values()):
-            doubtfuls = [k for k, v in per_claim.items() if v.status == "存疑"]
-            reasons.append(f"以下权利要求新颖性存疑: {', '.join(doubtfuls)}")
-        if all(v.status == "合规" for v in per_claim.values()):
-            reasons.append("全部权利要求具备新颖性")
+        if violations:
+            reasons.append(f"以下权利要求{v_label}: {', '.join(violations)}")
+        if doubtfuls:
+            reasons.append(f"以下权利要求{d_label}: {', '.join(doubtfuls)}")
+        if all_compliant:
+            reasons.append(c_label)
         result = ExamResult(
             article=article,
             status=status,

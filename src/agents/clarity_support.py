@@ -14,6 +14,7 @@ class ClaritySupportAgent(BaseExaminerAgent):
         patent: PatentDocument,
         references: list[ReferenceDocument],
         state: PipelineState,
+        **kwargs,
     ) -> str:
         return f"""请审查以下专利申请的权利要求书是否满足清楚、支持的要求。
 

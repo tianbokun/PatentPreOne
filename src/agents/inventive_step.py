@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Callable, Optional
 from src.agents.base_agent import BaseExaminerAgent
 from src.pipeline.state import PipelineState, ExamResult
 from src.parser.patent_parser import PatentDocument, ReferenceDocument
@@ -10,11 +10,46 @@ class InventiveStepAgent(BaseExaminerAgent):
     examination_scope = "权利要求书（结合说明书）"
     prompt_file = "06_inventive_step.txt"
 
-    def parse_response(self, response: str) -> ExamResult:
-        aggregated, per_claim = self._parse_claim_json(response, self.article, self.examination_scope)
-        if per_claim:
-            return aggregated
-        return super().parse_response(response)
+    async def examine(
+        self,
+        patent: PatentDocument,
+        references: list[ReferenceDocument],
+        state: PipelineState,
+        model_name: Optional[str] = None,
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> ExamResult:
+        if not state or not state.parsed_claims or not state.parsed_claims.claims:
+            return await super().examine(patent, references, state, model_name, on_token)
+
+        all_claim_keys = [c.key for c in state.parsed_claims.claims]
+
+        skip_set: set[str] = set()
+        if state.novelty and state.novelty.per_claim_results:
+            skip_set = set(state.novelty.violating_claims)
+
+        per_claim_results: dict[str, ExamResult] = {}
+        for c in state.parsed_claims.claims:
+            if c.key in skip_set:
+                per_claim_results[c.key] = ExamResult(
+                    status="跳过",
+                    reason="前序审查已判定不具备新颖性，跳过创造性评价",
+                    confidence=1.0,
+                )
+
+        remaining = [k for k in all_claim_keys if k not in skip_set]
+        if remaining:
+            result = await self._examine_claims_batched(
+                patent, references, state, model_name, on_token,
+                claim_keys=remaining,
+            )
+            if result.per_claim_results:
+                per_claim_results.update(result.per_claim_results)
+
+        return ExamResult.aggregate_from_claims(
+            per_claim_results,
+            article=self.article,
+            examination_scope=self.examination_scope,
+        )
 
     def get_references_for_agent(
         self, references: list[ReferenceDocument]
@@ -26,7 +61,11 @@ class InventiveStepAgent(BaseExaminerAgent):
         patent: PatentDocument,
         references: list[ReferenceDocument],
         state: PipelineState,
+        claim_keys: Optional[list[str]] = None,
+        **kwargs,
     ) -> str:
+        claims_text = self._get_filtered_claims_text(patent, state, claim_keys)
+
         novelty_skip = ""
         if state and state.novelty and state.novelty.per_claim_results:
             violating = state.novelty.violating_claims
@@ -43,7 +82,7 @@ class InventiveStepAgent(BaseExaminerAgent):
 发明名称: {patent.title}
 
 权利要求书:
-{patent.claims}
+{claims_text}
 
 说明书（含技术问题、有益效果）:
 {patent.description}
