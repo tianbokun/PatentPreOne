@@ -1,7 +1,7 @@
 <div align="center">
-  <h1>🧾 专利审查智能体 · Patent Exam Agent</h1>
-  <p><strong>LLM-Powered Substantive Examination Assistant for Chinese Patent Applications</strong></p>
-  <p>按《专利审查指南(2023)》逐条审查 · 自动出具结构化报告 · 全 Gradio Web UI</p>
+  <h1>🧾 PatentPreOne</h1>
+  <p><strong>LLM-Powered Patent Preliminary Examination (预审) Assistant</strong></p>
+  <p>按《专利审查指南(2023)》逐条筛查 · 自动出具结构化报告 · 全 Gradio Web UI</p>
   <p>
     <img src="https://img.shields.io/badge/Python-3.10+-blue" alt="Python">
     <img src="https://img.shields.io/badge/Gradio-6.x-red" alt="Gradio">
@@ -15,11 +15,13 @@
 
 ## 🌟 简介 | Introduction
 
-**专利审查智能体** 是一个基于 LLM 的中国专利实质审查辅助系统。它将《专利审查指南(2023)》全文构建为向量知识库，驱动 6 个审查 Agent 模拟真实审查流程，自动出具带证据链的结构化审查报告。
+**PatentPreOne** 是一个基于 LLM 的中国专利 **预审（Preliminary Examination）** 辅助系统。在正式向国知局提交专利申请之前，帮助代理机构快速筛查形式缺陷与明显实质性缺陷，提升申请质量、加速审查流程。
 
-> 如果你在专利行业工作（审查员、代理人、申请人），或者对 LLM + 法律 AI 应用感兴趣，欢迎试用并提出宝贵意见！
+> 预审 ≠ 实审：预审是正式提交前的快速筛查通道（由地方知识产权保护中心执行，1-30 个工作日），通过后可进入国知局快速审查通道；实审是提交后由国知局进行的正式法定审查程序，直接决定授权与否。PatentPreOne 服务于 **预审** 阶段。
 
-### 6 项实质审查
+> 如果你在专利行业工作（预审员、代理人、申请人），或者对 LLM + 法律 AI 应用感兴趣，欢迎试用并提出宝贵意见！
+
+### 6 项预审检查项
 
 | # | 审查项 | 对应法条 | Agent 职责 |
 |---|--------|----------|-----------|
@@ -29,6 +31,17 @@
 | 4 | ✏️ 清楚/支持 | 专利法第 26 条第 4 款 | 判断权利要求是否清楚、以说明书为依据 |
 | 5 | 🔍 新颖性 | 专利法第 22 条第 2 款 | 单独对比原则，逐权利要求比对 |
 | 6 | 💡 创造性 | 专利法第 22 条第 3 款 | 三步法分析，含对比文件组合评价 |
+
+### 预审 vs 实审
+
+| 对比维度 | 预审（PatentPreOne 适用场景） | 实审 |
+|---------|----------------------------|------|
+| **阶段** | 正式提交 **前** | 正式提交 **后**（3 年内请求） |
+| **执行机构** | 地方知识产权保护中心 | 国家知识产权局（CNIPA） |
+| **审查性质** | 前置快速筛查，非正式程序 | 正式法定审查程序 |
+| **审查内容** | 形式缺陷 + 明显实质性缺陷 + 初步三性判断 | 全面实质审查（新颖性/创造性/实用性等） |
+| **法律效力** | 不产生授权效力，通过后进入快速通道 | 直接决定授权或驳回 |
+| **审查周期** | 1-30 个工作日 | 发明 24-36 个月（快速通道 3-6 个月） |
 
 ---
 
@@ -138,7 +151,7 @@ python3 app.py
 ## 📁 项目结构 | Project Structure
 
 ```
-patent-exam-agent/
+PatentPreOne/
 ├── app.py                       # Gradio 主入口（UI + 事件处理）
 ├── app/
 │   ├── settings.py              # 应用配置 & 依赖注入
@@ -205,7 +218,7 @@ patent-exam-agent/
 
 | 方向 | 说明 |
 |------|------|
-| **🔍 审查精度** | LLM 的审查结论是否准确？证据链是否合理？有没有遗漏关键法条？ |
+| **🔍 审查精度** | LLM 的预审结论是否准确？筛查标准是否符合保护中心实务？有没有遗漏关键法条？ |
 | **📝 提示词工程** | 6 个 Agent 的系统提示词在 `config/prompts/` 下，欢迎优化 prompt 措辞 |
 | **⚖️ 审查流程** | 审查顺序是否合理？是否需要增加或合并审查项？ |
 | **🌐 多语言** | 是否有需求支持英文 / 日文 / 韩文专利申请？ |
@@ -213,6 +226,7 @@ patent-exam-agent/
 | **🖥️ UI 体验** | 页面布局、交互流程、报告展示是否可以改进？ |
 | **🚀 性能** | 审查速度慢？大文件解析卡顿？ |
 | **🧪 测试用例** | 你有真实的专利案例（公开/已授权）可以分享用于测试吗？ |
+| **🏛️ 预审实务** | 你是预审员或代理机构用户吗？预审流程、审查尺度、报告格式是否符合实际工作习惯？ |
 
 ### 如何贡献
 
@@ -243,4 +257,4 @@ MIT License — 详见 [LICENSE](LICENSE) 文件。
 
 如果这个项目对你有帮助，欢迎点亮右上角的 Star！你的支持是持续改进的动力。
 
-[![Star History Chart](https://api.star-history.com/svg?repos=your-username/patent-exam-agent&type=Date)](https://star-history.com/#your-username/patent-exam-agent&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=your-username/PatentPreOne&type=Date)](https://star-history.com/#your-username/PatentPreOne&Date)

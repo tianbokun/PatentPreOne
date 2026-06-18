@@ -39,3 +39,6 @@ Thumbs.db
 
 # PM2
 ecosystem.config.js
+
+# Manual test cases (not tracked)
+manual_test_cases/
