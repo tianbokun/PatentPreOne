@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional
 from openai import AsyncOpenAI, APIError, APITimeoutError
 
@@ -11,12 +12,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _sanitize_url(raw: str) -> str:
+    """清洗 URL：去掉不可见字符，补协议前缀"""
+    cleaned = re.sub(r'[^\x20-\x7E]', '', raw).strip()
+    if not cleaned.startswith(('http://', 'https://')):
+        cleaned = 'http://' + cleaned
+    return cleaned
+
+
 class LLMClient:
     def __init__(self, config: APIConfig):
         self.config = config
+        base_url = _sanitize_url(config.base_url).rstrip("/")
+        if not base_url.endswith("/v1"):
+            base_url += "/v1"
         self.client = AsyncOpenAI(
-            base_url=config.base_url.rstrip("/") + "/v1",
-            api_key=config.api_key,
+            base_url=base_url,
+            api_key=config.api_key or "sk-placeholder",
             timeout=config.timeout,
         )
 

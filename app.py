@@ -23,7 +23,7 @@ from app.application.api_config_service import list_configs as list_api_configs
 from app.application.api_config_service import add_config as add_api_config
 from app.application.api_config_service import remove_config as remove_api_config
 from app.application.api_config_service import update_config as update_api_config
-from app.application.api_config_service import test_connection, get_choices as get_api_choices
+from app.application.api_config_service import test_connection, diagnose_connection, get_choices as get_api_choices
 
 # Mark orphaned running tasks as failed (server restart)
 try:
@@ -787,6 +787,14 @@ with gr.Blocks(title="专利审查智能体") as app:
                     api_delete_btn = gr.Button("🗑️ 删除", variant="stop", scale=1)
                 api_add_msg = gr.Textbox(label="操作结果", interactive=False)
 
+                gr.Markdown("---\n#### 🔬 连接诊断")
+                with gr.Row():
+                    diag_url = gr.Textbox(label="诊断 URL", scale=2, placeholder="http://localhost:8000")
+                    diag_key = gr.Textbox(label="诊断 API Key", type="password", scale=1)
+                with gr.Row():
+                    diag_btn = gr.Button("🔬 开始诊断", variant="secondary", scale=1)
+                diag_output = gr.Textbox(label="诊断报告", interactive=False, lines=15, max_lines=30)
+
                 gr.Markdown("---\n### 编辑 API 配置")
                 with gr.Row():
                     api_edit_dropdown = gr.Dropdown(label="选择配置", choices=[], scale=1)
@@ -1106,6 +1114,16 @@ with gr.Blocks(title="专利审查智能体") as app:
         fn=_test_and_fetch,
         inputs=[api_name, api_url, api_key],
         outputs=[test_result, api_model_dropdown, api_model_fallback],
+    )
+
+    async def _run_diagnose(url, key):
+        report = await diagnose_connection(url, key)
+        return report
+
+    diag_btn.click(
+        fn=_run_diagnose,
+        inputs=[diag_url, diag_key],
+        outputs=diag_output,
     )
 
     # ---- System Provider Status ----

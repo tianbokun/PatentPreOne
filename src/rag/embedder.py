@@ -14,7 +14,7 @@ class Embedder:
         if self._model is None:
             try:
                 from sentence_transformers import SentenceTransformer
-                self._model = SentenceTransformer("BAAI/bge-m3")
+                self._model = SentenceTransformer("BAAI/bge-base-zh-v1.5")
             except ImportError:
                 self._model = None
         return self._model
