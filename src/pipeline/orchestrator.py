@@ -56,7 +56,7 @@ class PatentExamPipeline:
         claim_parser = ClaimParserAgent(self.llm)
         state.parsed_claims = await claim_parser.parse(
             patent,
-            on_token=self.on_token,
+            on_token=lambda t: self.on_token("权利要求解析", t) if self.on_token else None,
             on_phase=self.on_phase,
             timeout=1800,
         )

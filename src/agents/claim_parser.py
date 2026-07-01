@@ -140,6 +140,16 @@ class ClaimParserAgent:
         if on_phase:
             on_phase("权利要求解析", "正在调用 LLM（预填充中...）")
 
+        if on_phase:
+            async def heartbeat():
+                hb_start = time.time()
+                while True:
+                    await asyncio.sleep(30)
+                    on_phase("权利要求解析", f"⏳ LLM 调用中（已等待 {time.time()-hb_start:.0f}s）...")
+            hb_task = asyncio.create_task(heartbeat())
+        else:
+            hb_task = None
+
         try:
             response = await asyncio.wait_for(
                 self.llm.chat_stream(
@@ -153,7 +163,7 @@ class ClaimParserAgent:
             elapsed = time.time() - t0
             logger.error("LLM 调用失败 | 耗时=%.1fs 错误=%s", elapsed, e)
             if on_phase:
-                on_phase("权利要求解析", f"⚠️ LLM 调用失败: {e}")
+                on_phase("权利要求解析", f"⚠️ LLM 调用失败 [{type(e).__name__}]: {e} ({elapsed:.0f}s)")
             return ParsedClaims(
                 technical_field="",
                 independent_claims=[],
@@ -161,9 +171,15 @@ class ClaimParserAgent:
                 technical_features=[],
                 terminology={},
             )
+        finally:
+            if hb_task:
+                hb_task.cancel()
+                try:
+                    await hb_task
+                except asyncio.CancelledError:
+                    pass
 
         elapsed = time.time() - t0
-        logger.info("LLM 返回 | 耗时=%.1fs 响应=%dchars", elapsed, len(response or ""))
 
         if on_phase:
             on_phase("权利要求解析", "正在解析 LLM 响应...")

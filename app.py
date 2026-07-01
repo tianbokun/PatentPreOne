@@ -639,7 +639,8 @@ async def _run_exam_core(patent, references, model_name, user_id, task_id, progr
                     live_lines.append(f"---\n## 🔍 审查: {name}")
                 now = time.time()
                 if (now - last_yield > 0.3) or ("\n" in token):
-                    display = token.replace("\n", "\n  ")
+                    display = ''.join(c for c in token if c.isprintable() or c in '\n\r\t')
+                    display = display.replace("\n", "\n  ")
                     live_lines.append(f"📝 `{display}`")
                     token_buffer = ""
                     elapsed = time.time() - pipeline_start
