@@ -12,6 +12,7 @@ logger = logging.getLogger("app.exam")
 import gradio as gr
 
 from src.llm.client import LLMManager
+from src.llm.config_manager import APIConfig
 from src.llm.provider_registry import ProviderRegistry
 from src.parser.patent_parser import PatentParser, PatentDocument, ReferenceDocument
 from src.pipeline.orchestrator import PatentExamPipeline
