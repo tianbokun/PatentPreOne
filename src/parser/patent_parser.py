@@ -104,7 +104,10 @@ class PatentParser:
             if not os.path.exists(filepath):
                 continue
             ext = os.path.splitext(filepath)[1].lower()
-            text = BaseParser.extract_text(filepath, ext)
+            try:
+                text = BaseParser.extract_text(filepath, ext)
+            except Exception:
+                continue
             name = os.path.basename(filepath)
 
             if not doc.filename:
@@ -117,7 +120,7 @@ class PatentParser:
                 doc.description = text
                 doc.description_full = text
                 if not doc.title:
-                    first_line = text.split("\r")[0].strip()
+                    first_line = text.split("\n")[0].strip()
                     if first_line and len(first_line) > 2:
                         doc.title = first_line
                 doc.raw_text += f"\n\n=== 说明书 ===\n\n{text}"

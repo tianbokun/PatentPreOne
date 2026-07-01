@@ -17,6 +17,7 @@ class ExamResult:
     reference_used: list[str] = field(default_factory=list)
     examination_scope: str = ""  # 审查范围（固定值）
     per_claim_results: dict[str, 'ExamResult'] = field(default_factory=dict)
+    elapsed_seconds: float = 0.0
 
     @property
     def compliant_claims(self) -> list[str]:
@@ -111,6 +112,9 @@ class PipelineState:
     clarity_support: ExamResult = field(default_factory=ExamResult)
     novelty: ExamResult = field(default_factory=ExamResult)
     inventive_step: ExamResult = field(default_factory=ExamResult)
+
+    # 步骤耗时记录（秒）
+    step_timings: dict[str, float] = field(default_factory=dict)
 
     def all_results(self) -> list[tuple[str, ExamResult]]:
         return [

@@ -1,10 +1,13 @@
 import asyncio
+import logging
 import os
 import tempfile
 import json
 import time
 import traceback
 from typing import Optional
+
+logger = logging.getLogger("app.exam")
 
 import gradio as gr
 
@@ -41,9 +44,9 @@ except Exception as e:
 # ============================================================
 # Step Timeline Helper
 
-ALL_STEPS = ["权利要求解析", "保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
+ALL_STEPS = ["权利要求解析", "说明书压缩", "保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
 
-def render_step_timeline(current: str, completed: set) -> str:
+def render_step_timeline(current: str, completed: set, step_timings: dict[str, float] | None = None) -> str:
     nodes = ""
     for i, step in enumerate(ALL_STEPS):
         if step in completed:
@@ -52,7 +55,11 @@ def render_step_timeline(current: str, completed: set) -> str:
             cls, icon = "active", "●"
         else:
             cls, icon = "pending", "○"
-        nodes += f"""<div class="tl-node {cls}"><div class="tl-circle">{icon}</div><div class="tl-label">{step}</div></div>"""
+        duration = ""
+        if step_timings and step in step_timings:
+            t = step_timings[step]
+            duration = f"""<span class="tl-duration">{t:.1f}s</span>"""
+        nodes += f"""<div class="tl-node {cls}"><div class="tl-circle">{icon}</div><div class="tl-label">{step}{duration}</div></div>"""
         if i < len(ALL_STEPS) - 1:
             nodes += """<div class="tl-connector"></div>"""
     return f"""<div class="tl-wrap">{nodes}</div>"""
@@ -158,6 +165,10 @@ CUSTOM_CSS = """
 .tl-label {
     font-size: 11px; color: #495057; text-align: center;
     white-space: nowrap; line-height: 1.2;
+}
+.tl-duration {
+    display: block; font-size: 9px; color: #6c757d;
+    font-weight: 400; margin-top: 1px;
 }
 .tl-node.completed .tl-label { color: #28a745; font-weight: 600; }
 .tl-node.active .tl-label { color: #1a73e8; font-weight: 600; }
@@ -468,15 +479,61 @@ def clear_references() -> str:
 
 async def _run_exam_core(patent, references, model_name, user_id, task_id, progress=gr.Progress()):
     mgr = get_api_manager(user_id)
+
+    # LLM 健康检查：快速试探模型是否可用，避免无谓等待
+    health_msg = "⏳ 正在检测 LLM 模型状态..."
+    yield health_msg, health_msg, None, None, render_step_timeline("", set())
+    import httpx
+    from openai import AsyncOpenAI
+    configs = mgr.get_active()
+    if configs:
+        cfg = configs[0]
+        base_url = cfg.base_url.rstrip("/")
+        if not base_url.endswith("/v1"):
+            base_url += "/v1"
+        probe = AsyncOpenAI(
+            base_url=base_url,
+            api_key=cfg.api_key or "sk-placeholder",
+            timeout=httpx.Timeout(connect=10, read=60, write=10, pool=10),
+        )
+        try:
+            await asyncio.wait_for(
+                probe.chat.completions.create(
+                    model=cfg.model,
+                    messages=[{"role": "user", "content": "OK"}],
+                    max_tokens=5,
+                ),
+                timeout=60,
+            )
+            ok_msg = "✅ LLM 模型状态正常"
+            yield ok_msg, ok_msg, None, None, render_step_timeline("", set())
+        except asyncio.TimeoutError:
+            msg = "❌ 模型健康检查失败（60s 无响应），请前往「API 管理」重启大模型 API"
+            yield msg, msg, None, None, render_step_timeline("", set())
+            return
+        except Exception as e:
+            tb = traceback.format_exc()
+            msg = f"❌ 模型不可用，请检查 API 状态:\n\n{tb}"
+            yield msg, msg, None, None, render_step_timeline("", set())
+            return
+
     llm_manager = LLMManager(mgr.get_active())
     pipeline = PatentExamPipeline(llm_manager, knowledge_base)
 
-    names = ["保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
     event_queue: asyncio.Queue = asyncio.Queue()
 
-    def on_progress(name, percent):
-        idx = names.index(name) if name in names else 0
-        progress((idx + 1) / len(names), desc=f"正在审查: {name}")
+    def on_progress(name, percent, elapsed):
+        all_step_names = ALL_STEPS
+        idx = all_step_names.index(name) if name in all_step_names else 0
+        total = len(all_step_names)
+        completed_count = idx
+        if completed_count > 0:
+            avg = elapsed / completed_count
+            remaining = avg * (total - idx - 1)
+            desc = f"正在审查: {name} ({elapsed:.0f}s 已用, 预估剩余 ~{remaining:.0f}s)"
+        else:
+            desc = f"正在审查: {name} ({elapsed:.0f}s 已用)"
+        progress((idx + 1) / total, desc=desc)
 
     def on_phase(name, phase):
         event_queue.put_nowait(("phase", name, phase))
@@ -493,78 +550,33 @@ async def _run_exam_core(patent, references, model_name, user_id, task_id, progr
     current_name = ""
     completed_steps = set()
     last_yield = 0.0
+    pipeline_state = None
 
     def flush_live() -> str:
         return "\n".join(live_lines[-40:])
 
     def _tl():
-        return render_step_timeline(current_name, completed_steps)
+        timings = pipeline_state.step_timings if pipeline_state else None
+        return render_step_timeline(current_name, completed_steps, timings)
 
     async def run_pipeline():
+        nonlocal pipeline_state
         try:
-            state = await pipeline.run(
+            pipeline_state = await pipeline.run(
                 patent=patent,
                 references=references,
                 model_name=model_name if model_name and model_name != "默认" else None,
             )
-            await event_queue.put(("done", state))
-        except Exception as e:
-            tb = traceback.format_exc()
-            await event_queue.put(("error", f"{str(e)}\n\n```\n{tb}\n```"))
+            await event_queue.put(("done", pipeline_state))
 
-    pipeline_task = asyncio.create_task(run_pipeline())
-
-    while True:
-        item = await event_queue.get()
-
-        if item[0] == "phase":
-            _, name, phase = item
-            if name != current_name:
-                if current_name:
-                    completed_steps.add(current_name)
-                current_name = name
-                live_lines.append(f"---\n## 🔍 审查: {name}")
-            live_lines.append(f"- ⏳ {phase}")
-            now = time.time()
-            if "审查完成" in phase:
-                completed_steps.add(name)
-            if now - last_yield > 0.15 or "审查完成" in phase:
-                yield f"⏳ 正在审查: {name}", flush_live(), None, None, _tl()
-                last_yield = now
-
-        elif item[0] == "token":
-            _, name, token = item
-            token_buffer += token
-            if current_name != name:
-                if current_name:
-                    completed_steps.add(current_name)
-                current_name = name
-                live_lines.append(f"---\n## 🔍 审查: {name}")
-            now = time.time()
-            if (now - last_yield > 0.3) or ("\n" in token):
-                display = token_buffer.replace("\n", "\n  ")
-                live_lines.append(f"📝 `{display}`")
-                token_buffer = ""
-                yield f"⏳ LLM 响应中... ({name})", flush_live(), None, None, _tl()
-                last_yield = now
-
-        elif item[0] == "done":
-            _, state = item
-            if current_name:
-                completed_steps.add(current_name)
-            if token_buffer.strip():
-                live_lines.append(f"📝 `{token_buffer}`")
-            token_buffer = ""
-            full_log = "\n".join(live_lines[-200:])
-            storage.update_live_output(task_id, full_log)
-
+            # 持久化：即使页面刷新也保存结果
             try:
-                html_report = generate_html_report(state)
-                md_report = generate_markdown_report(state)
+                html_report = generate_html_report(pipeline_state)
+                md_report = generate_markdown_report(pipeline_state)
                 report_path = os.path.join(tempfile.gettempdir(), "patent_exam_report.html")
                 with open(report_path, "w", encoding="utf-8") as f:
                     f.write(html_report)
-                results_dict = state.to_report_dict()
+                results_dict = pipeline_state.to_report_dict()
                 results_list = [
                     {
                         "name": r["name"],
@@ -575,30 +587,147 @@ async def _run_exam_core(patent, references, model_name, user_id, task_id, progr
                     for r in results_dict["results"]
                 ]
                 storage.complete_task(task_id, results_list, html_report, md_report)
-                yield "✅ 审查完成!", flush_live(), report_path, html_report, _tl()
             except Exception as e:
                 tb = traceback.format_exc()
                 storage.fail_task(task_id, f"{str(e)}\n{tb}")
-                yield f"❌ 报告生成失败: {str(e)}", flush_live(), None, None, _tl()
-            break
 
-        elif item[0] == "error":
-            _, msg = item
-            if current_name:
-                completed_steps.add(current_name)
-            if token_buffer.strip():
-                live_lines.append(f"📝 `{token_buffer}`")
-            live_lines.append(f"❌ **错误**: {msg}")
-            full_log = "\n".join(live_lines[-200:])
-            storage.update_live_output(task_id, full_log)
-            storage.fail_task(task_id, msg)
-            yield f"❌ 审查失败: {msg}", flush_live(), None, None, _tl()
-            break
+        except Exception as e:
+            tb = traceback.format_exc()
+            await event_queue.put(("error", f"{str(e)}\n\n```\n{tb}\n```"))
+            storage.fail_task(task_id, str(e))
+
+    pipeline_task = asyncio.create_task(run_pipeline())
+    pipeline_start = time.time()
+
+    async def heartbeat_loop():
+        try:
+            while not pipeline_task.done():
+                await asyncio.sleep(5)
+                await event_queue.put(("elapsed",))
+        except asyncio.CancelledError:
+            pass
+
+    heartbeat_task = asyncio.create_task(heartbeat_loop())
+
+    try:
+        while True:
+            item = await event_queue.get()
+
+            if item[0] == "phase":
+                _, name, phase = item
+                if name != current_name:
+                    if current_name:
+                        completed_steps.add(current_name)
+                    current_name = name
+                    live_lines.append(f"---\n## 🔍 审查: {name}")
+                live_lines.append(f"- ⏳ {phase}")
+                now = time.time()
+                if "审查完成" in phase:
+                    completed_steps.add(name)
+                if now - last_yield > 0.15 or "审查完成" in phase:
+                    elapsed = time.time() - pipeline_start
+                    yield f"⏳ 正在审查: {name}（已运行 {elapsed:.0f}s）", flush_live(), None, None, _tl()
+                    last_yield = now
+
+            elif item[0] == "token":
+                _, name, token = item
+                token_buffer += token
+                if current_name != name:
+                    if current_name:
+                        completed_steps.add(current_name)
+                    current_name = name
+                    live_lines.append(f"---\n## 🔍 审查: {name}")
+                now = time.time()
+                if (now - last_yield > 0.3) or ("\n" in token):
+                    display = token.replace("\n", "\n  ")
+                    live_lines.append(f"📝 `{display}`")
+                    token_buffer = ""
+                    elapsed = time.time() - pipeline_start
+                    yield f"⏳ LLM 响应中... {name}（已运行 {elapsed:.0f}s）", flush_live(), None, None, _tl()
+                    last_yield = now
+
+            elif item[0] == "elapsed":
+                if current_name:
+                    elapsed = time.time() - pipeline_start
+                    yield f"⏳ 正在审查: {current_name}（已运行 {elapsed:.0f}s）", flush_live(), None, None, _tl()
+
+            elif item[0] == "done":
+                _, state = item
+                if current_name:
+                    completed_steps.add(current_name)
+                if token_buffer.strip():
+                    live_lines.append(f"📝 `{token_buffer}`")
+                token_buffer = ""
+
+                # 生成时序摘要
+                timings = state.step_timings
+                if timings:
+                    live_lines.append("---\n## ⏱ 审查耗时")
+                    total = 0
+                    for step in ALL_STEPS:
+                        t = timings.get(step)
+                        if t is not None:
+                            total += t
+                            live_lines.append(f"- {step}: {t:.1f}s")
+                        else:
+                            live_lines.append(f"- {step}: —")
+                    live_lines.append(f"**总耗时: {total:.1f}s**")
+
+                full_log = "\n".join(live_lines[-200:])
+                storage.update_live_output(task_id, full_log)
+
+                report_path = os.path.join(tempfile.gettempdir(), "patent_exam_report.html")
+                if os.path.exists(report_path):
+                    yield "✅ 审查完成!", flush_live(), report_path, None, _tl()
+                else:
+                    yield "✅ 审查完成!", flush_live(), None, None, _tl()
+                break
+
+            elif item[0] == "error":
+                _, msg = item
+                if current_name:
+                    completed_steps.add(current_name)
+                if token_buffer.strip():
+                    live_lines.append(f"📝 `{token_buffer}`")
+                err_elapsed = time.time() - pipeline_start
+                suggestions = (
+                    "\n\n💡 排查建议：\n"
+                    "   1. 查看监控: bash monitor_llm.sh watch\n"
+                    "   2. 重启模型: pm2 restart swift-api\n"
+                    "   3. 查看日志: pm2 logs swift-api --lines 20\n"
+                    "   4. 在「API 管理」标签页点击「重启大模型 API」按钮"
+                )
+                display_msg = f"❌ 审查失败（已运行 {err_elapsed:.0f}s）:\n{msg}{suggestions}"
+                live_lines.append(display_msg)
+                full_log = "\n".join(live_lines[-200:])
+                storage.update_live_output(task_id, full_log)
+                yield f"❌ 审查失败: {display_msg}", flush_live(), None, None, _tl()
+                break
+    finally:
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except asyncio.CancelledError:
+            pass
 
 
-async def run_examination(patent_file, model_name, user_id: str, progress=gr.Progress()):
+async def run_examination(patent_file, ref_file, model_name, user_id: str, progress=gr.Progress()):
     if session.patent is None:
         yield "请先上传并解析专利文件", "等待开始...", None, None, render_step_timeline("", set())
+        return
+
+    # 有文件暂存但未点击"添加"
+    if ref_file is not None:
+        fpath = _file_path(ref_file)
+        fname = os.path.basename(fpath) if fpath else "未知文件"
+        msg = f"⚠️ 对比文件「{fname}」已上传，请先点击「添加对比文件」按钮"
+        yield msg, msg, None, None, render_step_timeline("", set())
+        return
+
+    # 没有任何已添加的对比文件
+    if not session.references:
+        msg = "⚠️ 请先上传并添加至少一份对比文件"
+        yield msg, msg, None, None, render_step_timeline("", set())
         return
 
     try:
@@ -802,6 +931,12 @@ with gr.Blocks(title="专利审查智能体") as app:
                     api_edit_btn = gr.Button("🔄 更新模型", variant="secondary", scale=1)
                 api_edit_msg = gr.Textbox(label="操作结果", interactive=False)
 
+                gr.Markdown("---\n#### 🚀 本地大模型 API")
+                with gr.Row():
+                    start_api_btn = gr.Button("▶️ 启动 / 重启大模型 API", variant="primary", scale=1)
+                    api_status_btn = gr.Button("🔍 检查 API 状态", variant="secondary", scale=1)
+                api_control_msg = gr.Textbox(label="操作结果", interactive=False, lines=5, max_lines=15)
+
                 gr.Markdown("---\n### 🏭 系统提供商状态")
                 gr.Markdown("系统内置的 LLM 提供商（通过环境变量配置）：")
                 provider_table = gr.HTML(value="<p style='color:gray;'>点击下方按钮测试提供商</p>")
@@ -816,14 +951,14 @@ with gr.Blocks(title="专利审查智能体") as app:
                     app_applicant = gr.Textbox(label="申请人", scale=1)
                 gr.Markdown("#### 上传文件（按类型上传，至少上传一个）")
                 with gr.Row():
-                    file_claims = gr.File(label="权利要求书", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
-                    file_description = gr.File(label="说明书", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
+                    file_claims = gr.File(label="权利要求书", file_types=[".pdf", ".doc", ".docx", ".txt", ".xml"], scale=1)
+                    file_description = gr.File(label="说明书", file_types=[".pdf", ".doc", ".docx", ".txt", ".xml"], scale=1)
                 with gr.Row():
-                    file_abstract = gr.File(label="说明书摘要", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
-                    file_drawings = gr.File(label="说明书附图", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
+                    file_abstract = gr.File(label="说明书摘要", file_types=[".pdf", ".doc", ".docx", ".txt", ".xml"], scale=1)
+                    file_drawings = gr.File(label="说明书附图", file_types=[".pdf", ".doc", ".docx", ".txt", ".xml"], scale=1)
                 with gr.Row():
-                    file_request_form = gr.File(label="发明专利请求书", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
-                    file_exam_request = gr.File(label="实质审查请求书", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=1)
+                    file_request_form = gr.File(label="发明专利请求书", file_types=[".pdf", ".doc", ".docx", ".txt", ".xml"], scale=1)
+                    file_exam_request = gr.File(label="实质审查请求书", file_types=[".pdf", ".doc", ".docx", ".txt", ".xml"], scale=1)
                 with gr.Row():
                     create_app_btn = gr.Button("📦 创建申请", variant="primary", scale=1)
                 app_create_msg = gr.Textbox(label="操作结果", interactive=False)
@@ -863,14 +998,14 @@ with gr.Blocks(title="专利审查智能体") as app:
                 gr.Markdown("---\n或者手动上传：")
                 patent_file = gr.File(
                     label="上传专利文件 (PDF/DOC/DOCX/TXT)",
-                    file_types=[".pdf", ".doc", ".docx", ".txt"],
+                    file_types=[".pdf", ".doc", ".docx", ".txt", ".xml"],
                 )
                 parse_btn = gr.Button("📖 解析专利文件", variant="primary")
                 parse_result = gr.Textbox(label="解析结果", interactive=False)
 
                 gr.Markdown("### 步骤 2: 上传对比文件（可选）")
                 with gr.Row():
-                    ref_file = gr.File(label="选择对比文件", file_types=[".pdf", ".doc", ".docx", ".txt"], scale=2)
+                    ref_file = gr.File(label="选择对比文件", file_types=[".pdf", ".doc", ".docx", ".txt", ".xml"], scale=2)
                     with gr.Column(scale=1):
                         ref_novelty = gr.Checkbox(label="用于新颖性", value=True)
                         ref_inventive = gr.Checkbox(label="用于创造性", value=False)
@@ -1117,14 +1252,95 @@ with gr.Blocks(title="专利审查智能体") as app:
     )
 
     async def _run_diagnose(url, key):
-        report = await diagnose_connection(url, key)
-        return report
+        async for partial in diagnose_connection(url, key):
+            yield partial
 
     diag_btn.click(
         fn=_run_diagnose,
         inputs=[diag_url, diag_key],
         outputs=diag_output,
     )
+
+    # ---- Local LLM API Management ----
+    async def _start_swift_api():
+        import subprocess, time
+        pm2 = "/home/user/miniconda3/envs/swift/bin/pm2"
+        models_dir = "/home/user/公共的/dutianbo/models/Qwen2.5-0.5B-Instruct"
+        swift_bin = "/home/user/miniconda3/envs/swift/bin/swift"
+        lines = []
+        try:
+            # Check if already running
+            r = subprocess.run([pm2, "list"], capture_output=True, text=True, timeout=10)
+            if "swift-api" in r.stdout and "online" in r.stdout:
+                r2 = subprocess.run([pm2, "restart", "swift-api"], capture_output=True, text=True, timeout=30)
+                if r2.returncode != 0:
+                    lines.append(f"⚠️ PM2 restart failed:\n{r2.stderr}")
+                else:
+                    lines.append("✅ Swift API 已重启")
+                lines.append(f"⏳ 等待模型加载...")
+                time.sleep(2)
+            else:
+                lines.append("🔄 正在启动 Swift API...")
+                subprocess.run(
+                    [pm2, "delete", "swift-api"], capture_output=True, text=True, timeout=10,
+                )
+                subprocess.Popen(
+                    [pm2, "start", "ecosystem.config.js", "--only", "swift-api"],
+                    cwd="/home/user/公共的/dutianbo/PatentPreOne",
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                lines.append("⏳ 等待模型加载（约 30-60 秒）...")
+                time.sleep(3)
+            # Wait for API to be ready
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                try:
+                    r = subprocess.run(
+                        ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:8000/v1/models"],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    if r.stdout.strip() == "200":
+                        lines.append("✅ API 就绪 (port 8000)")
+                        break
+                except Exception:
+                    pass
+                time.sleep(3)
+            else:
+                lines.append("❌ API 未在 120 秒内就绪，请查看日志")
+            return "\n".join(lines)
+        except Exception as e:
+            return f"❌ 执行出错: {str(e)}"
+
+    async def _check_api_status():
+        import subprocess
+        pm2 = "/home/user/miniconda3/envs/swift/bin/pm2"
+        lines = []
+        try:
+            r = subprocess.run([pm2, "list"], capture_output=True, text=True, timeout=10)
+            if "swift-api" in r.stdout:
+                if "online" in r.stdout:
+                    lines.append("✅ PM2 中 Swift API 状态: online")
+                elif "stopped" in r.stdout:
+                    lines.append("⛔ PM2 中 Swift API 状态: stopped")
+                else:
+                    lines.append(f"⚠️ Swift API 状态未知:\n{r.stdout}")
+            else:
+                lines.append("❌ PM2 中未找到 swift-api")
+            # Check HTTP
+            r2 = subprocess.run(
+                ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:8000/v1/models"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if r2.stdout.strip() == "200":
+                lines.append("✅ HTTP 端口 8000 响应正常")
+            else:
+                lines.append(f"❌ HTTP 端口 8000 无响应 (HTTP {r2.stdout})")
+            return "\n".join(lines)
+        except Exception as e:
+            return f"❌ 检查出错: {str(e)}"
+
+    start_api_btn.click(fn=_start_swift_api, inputs=[], outputs=api_control_msg)
+    api_status_btn.click(fn=_check_api_status, inputs=[], outputs=api_control_msg)
 
     # ---- System Provider Status ----
     def _refresh_providers():
@@ -1213,17 +1429,24 @@ with gr.Blocks(title="专利审查智能体") as app:
         app_id = app_choice.split(" | ")[0].strip()
         return set_patent_from_app(app_id, uid)
 
-    async def _run_exam(patent_file, model_name, state, progress=gr.Progress()):
+    async def _run_exam(patent_file, ref_file, model_name, state, progress=gr.Progress()):
         uid = _user_id(state)
-        async for val in run_examination(patent_file, model_name, uid, progress=progress):
-            yield val
+        logger.info("_run_exam 触发 | patent_file=%s model=%s uid=%s session.patent=%s",
+                     patent_file, model_name, uid, session.patent is not None)
+        try:
+            async for val in run_examination(patent_file, ref_file, model_name, uid, progress=progress):
+                yield val
+        except Exception as e:
+            tb = traceback.format_exc()
+            err_msg = f"❌ 未知错误: {str(e)}\n\n```\n{tb}\n```"
+            yield err_msg, err_msg, None, None, render_step_timeline("", set())
 
     patent_filter_input.change(fn=_filter_patent_apps, inputs=[patent_filter_input, user_state], outputs=patent_app_dropdown)
     patent_app_dropdown.select(fn=_load_patent_app, inputs=[patent_app_dropdown, user_state], outputs=app_load_result)
     parse_btn.click(fn=parse_patent_file, inputs=patent_file, outputs=parse_result)
-    ref_add_btn.click(fn=add_reference_file, inputs=[ref_file, ref_novelty, ref_inventive], outputs=ref_result).then(fn=get_reference_table, outputs=ref_table)
+    ref_add_btn.click(fn=add_reference_file, inputs=[ref_file, ref_novelty, ref_inventive], outputs=ref_result).then(fn=get_reference_table, outputs=ref_table).then(fn=lambda: gr.update(value=None), outputs=ref_file)
     ref_clear_btn.click(fn=clear_references, outputs=ref_result).then(fn=lambda: [], outputs=ref_table)
-    start_btn.click(fn=_run_exam, inputs=[patent_file, model_selector, user_state], outputs=[progress_info, live_output, report_download, report_display, step_timeline], show_progress="hidden")
+    start_btn.click(fn=_run_exam, inputs=[patent_file, ref_file, model_selector, user_state], outputs=[progress_info, live_output, report_download, report_display, step_timeline], show_progress="hidden")
 
     # ---- Reports (Tab 4) ----
     def _refresh_history(state):
@@ -1307,17 +1530,5 @@ with gr.Blocks(title="专利审查智能体") as app:
 
 
 if __name__ == "__main__":
-    app.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Soft(), share=False, css=CUSTOM_CSS,
-        js="""
-function() {
-    setInterval(function() {
-        document.querySelectorAll('[class*="progress"], [class*="runtime"], .loading, [class*="Processing"], [class*="processing"]')
-            .forEach(function(el) { el.style.display = 'none'; });
-        document.querySelectorAll('span, div').forEach(function(el) {
-            if (el.textContent.includes('processing') || el.textContent.match(/\\d+\\.\\d+s/)) {
-                el.style.display = 'none';
-            }
-        });
-    }, 200);
-}
-"""  )
+    app.queue(default_concurrency_limit=5)
+    app.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Soft(), share=False, css=CUSTOM_CSS)

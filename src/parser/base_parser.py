@@ -13,6 +13,8 @@ class BaseParser:
             return BaseParser._extract_doc(filepath)
         elif ext == ".txt":
             return BaseParser._extract_txt(filepath)
+        elif ext == ".xml":
+            return BaseParser._extract_xml(filepath)
         else:
             raise ValueError(f"不支持的文件格式: {ext}")
 
@@ -61,94 +63,37 @@ class BaseParser:
         except Exception:
             pass
 
-        # Fallback: olefile-based extraction via UTF-16LE text-run scanning
-        olefile_succeeded = False
+        # Fallback: olefile-based UTF-16LE block extraction
         try:
             import olefile
             ole = olefile.OleFileIO(filepath)
             if ole.exists("WordDocument"):
                 data = ole.openstream("WordDocument").read()
-                text_runs = []
-                i = 0
-                while i < len(data) - 1:
-                    lo = data[i]
-                    hi = data[i + 1]
-                    if lo == 0 and hi == 0:
-                        i += 2
-                        continue
-                    is_chinese = 0x4E00 <= (hi << 8 | lo) <= 0x9FFF
-                    is_ascii = 0x20 <= lo <= 0x7E and hi == 0x00
-                    is_cjk_punct = 0x3000 <= (hi << 8 | lo) <= 0x303F or \
-                                    0xFF00 <= (hi << 8 | lo) <= 0xFFEF
-                    if is_chinese or is_ascii or is_cjk_punct:
-                        start = i
-                        while i < len(data) - 1:
-                            lo2 = data[i]
-                            hi2 = data[i + 1]
-                            c = hi2 << 8 | lo2
-                            valid = 0x4E00 <= c <= 0x9FFF or \
-                                    0x20 <= lo2 <= 0x7E and hi2 == 0x00 or \
-                                    0x3000 <= c <= 0x303F or \
-                                    0xFF00 <= c <= 0xFFEF or \
-                                    c in (0x0D, 0x0A, 0x09)
-                            if not valid:
-                                break
-                            i += 2
-                        run_len = (i - start) // 2
-                        if run_len >= 3:
-                            raw = data[start:i]
-                            try:
-                                text = raw.decode("utf-16-le")
-                                text_runs.append(text)
-                            except Exception:
-                                pass
-                        continue
-                    i += 2
-                clean_runs = []
-                for run in text_runs:
-                    ascii_alpha = sum(1 for c in run if 'A' <= c <= 'Z' or 'a' <= c <= 'z')
-                    cjk_count = sum(1 for c in run if '\u4e00' <= c <= '\u9fff')
-                    total = len(run)
-                    if total > 0 and cjk_count > 0 and ascii_alpha / cjk_count > 0.3:
-                        continue
-                    clean_runs.append(run)
-                if clean_runs:
-                    result = "".join(clean_runs).strip()
-                    chars = list(result)
-                    cleaned = []
-                    for i, ch in enumerate(chars):
-                        if '\u4e00' <= ch <= '\u9fff':
-                            prev_cjk = i > 0 and (
-                                '\u4e00' <= chars[i-1] <= '\u9fff' or
-                                '\u3000' <= chars[i-1] <= '\u303f' or
-                                '\uff00' <= chars[i-1] <= '\uffef'
-                            )
-                            next_cjk = i < len(chars)-1 and (
-                                '\u4e00' <= chars[i+1] <= '\u9fff' or
-                                '\u3000' <= chars[i+1] <= '\u303f' or
-                                '\uff00' <= chars[i+1] <= '\uffef'
-                            )
-                            next_digit = i < len(chars)-1 and chars[i+1].isdigit()
-                            if not prev_cjk and not next_cjk and not next_digit:
-                                continue
-                        cleaned.append(ch)
-                    result = ''.join(cleaned).strip()
-                    cjk_ratio = sum(1 for c in result if '\u4e00' <= c <= '\u9fff') / max(len(result), 1)
-                    olefile_succeeded = True
-                    if len(result) >= 10 and cjk_ratio > 0.1:
-                        pieces.append(result)
+                decoded = data.decode('utf-16-le', errors='replace')
+                blocks = []
+                current = []
+                for ch in decoded:
+                    cp = ord(ch)
+                    valid = (0x4E00 <= cp <= 0x9FFF or 0x3000 <= cp <= 0x303F or
+                             0xFF00 <= cp <= 0xFFEF or 0x20 <= cp <= 0x7E or
+                             cp in (0x0D, 0x0A, 0x09, 0x00A0) or ch.isdigit())
+                    if valid:
+                        current.append(ch)
+                    else:
+                        if len(current) >= 20:
+                            blocks.append(''.join(current))
+                        current = []
+                if len(current) >= 20:
+                    blocks.append(''.join(current))
+                for b in blocks:
+                    cjk = sum(1 for c in b if '\u4e00' <= c <= '\u9fff')
+                    if cjk / max(len(b), 1) >= 0.2 and len(b) >= 10:
+                        pieces.append(b)
             ole.close()
             if pieces:
                 return "\n".join(pieces)
         except Exception:
             pass
-
-        # Last resort: scan file for printable sequences with encoding detection
-        if olefile_succeeded:
-            raise ValueError(
-                f"无法提取 .doc 文件内容: {os.path.basename(filepath)}。"
-                f"请安装 antiword (apt install antiword) 或将文件另存为 .docx。"
-            )
         import chardet
         with open(filepath, "rb") as f:
             raw = f.read()
@@ -170,7 +115,9 @@ class BaseParser:
             except Exception:
                 pass
         if best_text:
-            return best_text
+            cjk = sum(1 for c in best_text if '\u4e00' <= c <= '\u9fff')
+            if cjk / max(len(best_text), 1) > 0.01:
+                return best_text
 
         raise ValueError(
             f"无法提取 .doc 文件内容: {os.path.basename(filepath)}。"
@@ -181,3 +128,16 @@ class BaseParser:
     def _extract_txt(filepath: str) -> str:
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
             return f.read()
+
+    @staticmethod
+    def _extract_xml(filepath: str) -> str:
+        import xml.etree.ElementTree as ET
+        tree = ET.parse(filepath)
+        root = tree.getroot()
+        texts = []
+        for elem in root.iter():
+            if elem.text and elem.text.strip():
+                texts.append(elem.text.strip())
+            if elem.tail and elem.tail.strip():
+                texts.append(elem.tail.strip())
+        return "\n".join(texts)

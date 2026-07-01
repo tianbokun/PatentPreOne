@@ -312,6 +312,7 @@ class BaseExaminerAgent:
                 )
                 result = self.parse_response(response)
                 elapsed = time.time() - t0
+                result.elapsed_seconds = elapsed
                 self.logger.info(
                     "attempt=%d status=%s confidence=%.2f elapsed=%.1fs",
                     attempt + 1, result.status, result.confidence, elapsed,
@@ -333,9 +334,11 @@ class BaseExaminerAgent:
                         patent, references, state, force_json=True
                     )
                     continue
-                return ExamResult(
+                result = ExamResult(
                     article=self.article,
                     status="存疑",
                     reason=f"审查过程出错: {str(e)}",
                     confidence=0.0,
                 )
+                result.elapsed_seconds = time.time() - t0
+                return result

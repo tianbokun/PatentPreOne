@@ -1,20 +1,24 @@
+import asyncio
 import json
 import os
+import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 from src.llm.client import LLMManager
 from src.parser.patent_parser import PatentDocument
-
+from .logger import get_agent_logger
 
 PROMPT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "config", "prompts")
+
+logger = get_agent_logger("claim_parser")
 
 
 @dataclass
 class Claim:
     number: int
     text: str
-    type: str = ""  # "independent" or "dependent"
+    type: str = ""
     depends_on: list[int] = field(default_factory=list)
 
     @property
@@ -109,7 +113,13 @@ class ClaimParserAgent:
 
 请严格按照JSON格式输出解析结果。"""
 
-    async def parse(self, patent: PatentDocument) -> ParsedClaims:
+    async def parse(
+        self,
+        patent: PatentDocument,
+        on_token: Optional[Callable[[str], None]] = None,
+        on_phase: Optional[Callable[[str, str], None]] = None,
+        timeout: int = 1800,
+    ) -> ParsedClaims:
         system_prompt = self.load_system_prompt()
         user_message = self._build_user_message(patent)
 
@@ -118,20 +128,91 @@ class ClaimParserAgent:
             {"role": "user", "content": user_message},
         ]
 
+        claims_len = len(patent.claims or "")
+        desc_len = len(patent.description or "")
+        abstract_len = len(patent.abstract or "")
+        logger.info(
+            "开始解析权利要求 | claims=%dchars desc=%dchars abstract=%dchars",
+            claims_len, desc_len, abstract_len,
+        )
+        t0 = time.time()
+
+        if on_phase:
+            on_phase("权利要求解析", "正在调用 LLM（预填充中...）")
+
         try:
-            response = await self.llm.chat_stream(
-                messages=messages,
-                temperature=0.2,
+            response = await asyncio.wait_for(
+                self.llm.chat_stream(
+                    messages=messages,
+                    temperature=0.2,
+                    on_token=on_token,
+                ),
+                timeout=timeout,
             )
+        except (asyncio.TimeoutError, RuntimeError) as e:
+            elapsed = time.time() - t0
+            logger.error("LLM 调用失败 | 耗时=%.1fs 错误=%s", elapsed, e)
+            if on_phase:
+                on_phase("权利要求解析", f"⚠️ LLM 调用失败: {e}")
+            return ParsedClaims(
+                technical_field="",
+                independent_claims=[],
+                dependent_claims=[],
+                technical_features=[],
+                terminology={},
+            )
+
+        elapsed = time.time() - t0
+        logger.info("LLM 返回 | 耗时=%.1fs 响应=%dchars", elapsed, len(response or ""))
+
+        if on_phase:
+            on_phase("权利要求解析", "正在解析 LLM 响应...")
+
+        if not response or not response.strip():
+            logger.warning("LLM 返回空响应 | 耗时=%.1fs", elapsed)
+            return ParsedClaims(
+                technical_field="",
+                independent_claims=[],
+                dependent_claims=[],
+                technical_features=[],
+                terminology={},
+            )
+
+        try:
             cleaned = response.strip()
             if cleaned.startswith("```"):
                 cleaned = cleaned.split("\n", 1)[1]
                 cleaned = cleaned.rsplit("\n", 1)[0]
                 if cleaned.endswith("```"):
                     cleaned = cleaned[:-3].strip()
+
             data = json.loads(cleaned)
-            return ParsedClaims.from_dict(data)
-        except (json.JSONDecodeError, Exception) as e:
+            result = ParsedClaims.from_dict(data)
+            logger.info(
+                "解析完成 | claims=%d 独立=%d 从属=%d",
+                len(result.claims),
+                len(result.independent_claims),
+                len(result.dependent_claims),
+            )
+            if on_phase:
+                on_phase("权利要求解析", "解析完成")
+            return result
+        except json.JSONDecodeError as e:
+            logger.error(
+                "JSON 解析失败 | 耗时=%.1fs 错误=%s 原始响应(前200字)=%s",
+                time.time() - t0, e, response[:200],
+            )
+            return ParsedClaims(
+                technical_field="",
+                independent_claims=[],
+                dependent_claims=[],
+                technical_features=[],
+                terminology={},
+            )
+        except Exception as e:
+            logger.error(
+                "解析异常 | 耗时=%.1fs 错误=%s", time.time() - t0, e,
+            )
             return ParsedClaims(
                 technical_field="",
                 independent_claims=[],

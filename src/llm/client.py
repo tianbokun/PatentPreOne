@@ -1,7 +1,10 @@
 import asyncio
 import logging
 import re
+import traceback
 from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional
+
+import httpx
 from openai import AsyncOpenAI, APIError, APITimeoutError
 
 from .config_manager import APIConfig
@@ -26,10 +29,14 @@ class LLMClient:
         base_url = _sanitize_url(config.base_url).rstrip("/")
         if not base_url.endswith("/v1"):
             base_url += "/v1"
+        read_timeout = config.timeout if config.timeout and config.timeout > 0 else 1800
+        if read_timeout < 300:
+            logger.warning("config.timeout=%ds 过短, 提升至 1800s (CPU 推理较慢)", read_timeout)
+            read_timeout = 1800
         self.client = AsyncOpenAI(
             base_url=base_url,
             api_key=config.api_key or "sk-placeholder",
-            timeout=config.timeout,
+            timeout=httpx.Timeout(connect=30, read=read_timeout, write=30, pool=30),
         )
 
     async def chat(
@@ -77,11 +84,17 @@ class LLMClient:
                 if delta and delta.content:
                     yield delta.content
         except APITimeoutError:
+            logger.exception("LLM stream timed out")
             raise RuntimeError(f"API 请求超时 (>{self.config.timeout}s)")
         except APIError as e:
+            logger.exception(f"LLM stream API error: {e.status_code} {e.message}")
             raise RuntimeError(f"API 错误 ({e.status_code}): {e.message}")
         except Exception as e:
-            raise RuntimeError(f"LLM 流式调用失败: {str(e)}")
+            logger.exception("LLM stream failed unexpectedly")
+            exc_type = type(e).__name__
+            exc_msg = str(e) or f"{exc_type}（未收到数据）"
+            timeout_info = f" [模型={self.config.model} read={self.config.timeout}s]"
+            raise RuntimeError(f"LLM 流式调用失败 [{exc_type}]: {exc_msg}{timeout_info}")
 
     async def chat_stream_with_callback(
         self,

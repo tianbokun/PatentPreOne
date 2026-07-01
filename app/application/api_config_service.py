@@ -26,7 +26,7 @@ def add_config(user_id: str, name, base_url, api_key, model, model_fallback) -> 
     if not name or not base_url or not api_key or not model_name:
         return "请填写所有字段", list_configs(user_id)
     try:
-        mgr.add(APIConfig(name=name, base_url=base_url, api_key=api_key, model=model_name))
+        mgr.add(APIConfig(name=name, base_url=base_url, api_key=api_key, model=model_name, timeout=1800))
         return f"✅ 已添加: {name}", list_configs(user_id)
     except ValueError as e:
         return f"❌ {e}", list_configs(user_id)
@@ -67,91 +67,137 @@ async def test_connection(name, base_url, api_key) -> tuple[str, list[str]]:
         return f"❌ 连接失败: {str(e)}", []
 
 
-async def diagnose_connection(raw_url: str, api_key: str) -> str:
-    """详细诊断 API 连接，返回完整异常链"""
+async def diagnose_connection(raw_url: str, api_key: str):
+    """详细诊断 API 连接，逐步 yield 结果"""
     import httpx as _httpx
     from openai import AsyncOpenAI as _AsyncOpenAI
     import openai as _openai
 
     parts = []
-    def log(msg: str) -> None:
+    def emit(msg: str) -> None:
         parts.append(msg)
 
-    log("=" * 50)
-    log("🔬 API 连接诊断")
-    log("=" * 50)
-    log(f"Python:          {__import__('sys').version}")
-    log(f"openai:          {_openai.__version__}")
-    log(f"httpx:           {_httpx.__version__}")
-    log("")
-    log(f"[原始 URL] repr: {raw_url!r}")
-    log(f"[原始 URL] bytes: {raw_url.encode('utf-8')!r}")
-    log(f"[原始 URL] 长度:  {len(raw_url)} 字符")
-    _cleaned_display = _RE_NONPRINT.sub('', raw_url).strip()
-    log(f"[清洗后 URL]:     {_cleaned_display!r}")
-    log("")
+    def flush():
+        return "\n".join(parts)
 
-    # httpx 直连测试 (原始 URL 清洗后)
+    emit("=" * 50)
+    emit("🔬 API 连接诊断")
+    emit("=" * 50)
+    emit(f"Python:          {__import__('sys').version}")
+    emit(f"openai:          {_openai.__version__}")
+    emit(f"httpx:           {_httpx.__version__}")
+    emit("")
+    emit(f"[原始 URL] repr: {raw_url!r}")
+    yield flush()
+
+    # 统一 URL 规范化
     cleaned = _RE_NONPRINT.sub('', raw_url).strip()
     if not cleaned.startswith(('http://', 'https://')):
         cleaned = 'http://' + cleaned
-    test_urls = [cleaned.rstrip("/") + "/v1"]
-    if 'localhost' in cleaned:
-        test_urls.append(cleaned.replace('localhost', '127.0.0.1').rstrip("/") + "/v1")
+    models_endpoint = cleaned.rstrip("/")
+    if not models_endpoint.endswith("/v1"):
+        models_endpoint += "/v1"
+
+    # ====== 步骤 1: httpx 直连 ======
+    emit("")
+    emit("=" * 40)
+    emit("📡 步骤 1: httpx 直连测试")
+    emit("=" * 40)
+    test_urls = [models_endpoint]
+    if 'localhost' in models_endpoint:
+        test_urls.append(models_endpoint.replace('localhost', '127.0.0.1'))
 
     for label, url in [("localhost", test_urls[0])] + ([("127.0.0.1", test_urls[1])] if len(test_urls) > 1 else []):
-        log(f"[httpx 直连] {label}: {url}")
+        emit(f"[httpx 直连] {label}: {url}")
         try:
-            async with _httpx.AsyncClient(timeout=5) as c:
-                resp = await c.get(url + "/models", timeout=5)
-                log(f"  [OK] GET /v1/models → {resp.status_code}")
-                log(f"  响应: {resp.text[:200]}")
+            async with _httpx.AsyncClient(timeout=10) as c:
+                resp = await c.get(url + "/models", timeout=10)
+                emit(f"  [OK] GET /v1/models → {resp.status_code}")
+                emit(f"  响应: {resp.text[:200]}")
         except Exception as e:
-            log(f"  [FAIL] {type(e).__name__}: {e}")
-            _walk_cause(e, log, "  ")
-        log("")
+            emit(f"  [FAIL] {type(e).__name__}: {e}")
+            _walk_cause(e, emit, "  ")
+        emit("")
+    yield flush()
 
-    # AsyncOpenAI 测试 (localhost)
-    from src.llm.client import LLMClient, _sanitize_url
-    from src.llm.config_manager import APIConfig
-
-    log("[AsyncOpenAI] 使用清洗后 URL 测试")
-    safe_url = _sanitize_url(raw_url)
-    log(f"  _sanitize_url 输出: {safe_url!r}")
-    config = APIConfig(name="诊断", base_url=safe_url, api_key=api_key, model="test")
+    # ====== 步骤 2: AsyncOpenAI 初始化 & models.list ======
+    emit("=" * 40)
+    emit("🔌 步骤 2: AsyncOpenAI 客户端测试")
+    emit("=" * 40)
+    emit(f"  规范化 URL: {models_endpoint!r}")
     try:
-        client = LLMClient(config)
-        log("  [OK] 客户端初始化成功")
+        diag_client = _AsyncOpenAI(
+            base_url=models_endpoint,
+            api_key=api_key or "sk-placeholder",
+            timeout=_httpx.Timeout(connect=10, read=600, write=10, pool=10),
+        )
+        emit("  [OK] 客户端初始化成功")
     except Exception as e:
-        log(f"  [FAIL] 初始化失败: {type(e).__name__}: {e}")
-        _walk_cause(e, log, "  ")
-        log("")
-        return "\n".join(parts)
+        emit(f"  [FAIL] 初始化失败: {type(e).__name__}: {e}")
+        _walk_cause(e, emit, "  ")
+        emit("")
+        yield flush()
+        return
+    yield flush()
 
     try:
-        models = await client.client.models.list()
+        models = await diag_client.models.list()
         model_ids = [m.id for m in models.data]
-        log(f"  [OK] models.list() → {model_ids}")
+        emit(f"  [OK] models.list() → {model_ids}")
     except Exception as e:
-        log(f"  [FAIL] models.list() → {type(e).__name__}: {e}")
-        _walk_cause(e, log, "  ")
+        emit(f"  [FAIL] models.list() → {type(e).__name__}: {e}")
+        _walk_cause(e, emit, "  ")
         model_ids = []
+    yield flush()
 
+    # ====== 步骤 3: 完整对话测试 ======
     if model_ids:
-        config2 = APIConfig(name="诊断2", base_url=safe_url, api_key=api_key, model=model_ids[0])
-        try:
-            client2 = LLMClient(config2)
-            resp = await client2.client.chat.completions.create(
-                model=model_ids[0], messages=[{"role":"user","content":"OK"}], max_tokens=5
-            )
-            log(f"  [OK] chat 测试 → {resp.choices[0].message.content}")
-        except Exception as e:
-            log(f"  [FAIL] chat 测试 → {type(e).__name__}: {e}")
-            _walk_cause(e, log, "  ")
+        emit("")
+        emit("=" * 40)
+        emit("💬 步骤 3: 完整对话测试")
+        emit("=" * 40)
+        import time as _time
+        t0 = _time.time()
 
-    log("")
-    log("=" * 50)
-    return "\n".join(parts)
+        messages = [
+            {"role": "user", "content": "请用一句话介绍你自己。"},
+        ]
+        emit("")
+        emit("[INPUT] messages:")
+        for m in messages:
+            emit(f"  {m['role']}: {m['content'][:80]}")
+        emit("---")
+        yield flush()
+
+        try:
+            resp = await diag_client.chat.completions.create(
+                model=model_ids[0],
+                messages=messages,
+                max_tokens=100,
+                temperature=0.3,
+            )
+            elapsed = _time.time() - t0
+            content = resp.choices[0].message.content or ""
+            usage = resp.usage
+            tokens_out = usage.completion_tokens if usage else 0
+            tokens_in = usage.prompt_tokens if usage else 0
+            speed = tokens_out / elapsed if elapsed > 0 else 0
+
+            emit("")
+            emit(f"[OUTPUT] {content}")
+            emit(f"[耗时] {elapsed:.1f}s (输入 {tokens_in} tok / 输出 {tokens_out} tok / {speed:.1f} tok/s)")
+        except Exception as e:
+            emit(f"  [FAIL] 对话测试 → {type(e).__name__}: {e}")
+            _walk_cause(e, emit, "  ")
+        yield flush()
+    else:
+        emit("")
+        emit("⚠️ 跳过对话测试：未获取到可用模型")
+        yield flush()
+
+    emit("")
+    emit("=" * 50)
+    yield flush()
 
 
 def _walk_cause(exc: Exception, log, indent: str = "") -> None:
