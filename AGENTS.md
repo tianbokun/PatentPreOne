@@ -2,10 +2,17 @@
 
 ## Environment
 - **Python**: 3.10 in conda env `swift`
-- **LLM**: Qwen2.5-0.5B-Instruct via Swift API (port 8000, OpenAI-compatible)
+- **LLM**: Qwen2.5-0.5B-Instruct via **llama.cpp** (port 8000, OpenAI-compatible)
 - **PM2**: Manages `patentpreone` (port 7860, Gradio) + `swift-api` (port 8000)
-- **OS**: KylinOS, no sudo, nosuid filesystem, 7.8GB RAM, no GPU
+- **OS**: KylinOS, no sudo, nosuid filesystem, 7.8GB RAM, no GPU, KYSEC security module
 - **Working dir**: `/home/user/公共的/dutianbo/PatentPreOne`
+- **llama.cpp**: compiled from source at `/home/user/公共的/dutianbo/llama.cpp/build/`
+
+## GGUF Models
+- 0.5B Q4_K_M: `/home/user/公共的/dutianbo/models/Qwen2.5-0.5B-Instruct/qwen0.5b-Q4_K_M.gguf` (380MB)
+- 1.5B Q4_K_M: `/home/user/公共的/dutianbo/models/Qwen2.5-1.5B-Instruct/qwen1.5b-Q4_K_M.gguf` (941MB)
+
+**Switch model**: edit `/home/user/公共的/dutianbo/llama.cpp/run-llama-server.sh`, change the `-m` path, then `pm2 restart swift-api`.
 
 ## Key Commands
 ```bash
@@ -38,13 +45,8 @@ pm2 list
 pm2 logs patentpreone --lines 20
 pm2 logs swift-api --lines 20
 
-# Deploy Swift API
-pm2 delete swift-api 2>/dev/null; \
-cd /tmp && \
-nohup $HOME/miniconda3/envs/swift/bin/swift deploy \
-  --model_path /home/user/公共的/dutianbo/models/Qwen2.5-0.5B-Instruct \
-  --dtype bfloat16 --max_model_len 8192 --port 8000 > /dev/null 2>&1 & \
-sleep 30 && pm2 start ecosystem.config.js --only swift-api
+# Monitoring (llama.cpp version)
+bash /home/user/公共的/dutianbo/monitor_llm.sh watch
 
 # Clear Python cache
 find /home/user/公共的/dutianbo/PatentPreOne -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null
@@ -59,6 +61,7 @@ find /home/user/公共的/dutianbo/PatentPreOne -type d -name __pycache__ -exec 
 - `ecosystem.config.js` - PM2 configuration
 - `src/rag/embedder.py` - Embedding model: bge-base-zh-v1.5
 - `.env` - API keys (placeholder "xxx")
+- `/home/user/公共的/dutianbo/llama.cpp/run-llama-server.sh` - Wrapper script for llama.cpp server (change `-m` to switch model)
 
 ## Important Notes
 - **.doc file parsing**: Uses olefile to extract WordDocument stream as UTF-16LE, then finds CJK-rich blocks (>=20% CJK ratio). No antiword/catdoc needed.
@@ -66,5 +69,8 @@ find /home/user/公共的/dutianbo/PatentPreOne -type d -name __pycache__ -exec 
 - **API URL issues**: Gradio may inject invisible/zero-width characters. `_sanitize_url()` in `client.py` strips non-printable chars and adds `http://` prefix.
 - **Memory limit**: ~2-3GB free. Keep only essential services running.
 - **Cache**: Chunks cache at `data/chunks.db`. Delete to force re-indexing.
-- **bfloat16 works fine**: The earlier short prompt "hang" was caused by invalid `--dtype float32` arg (crashes swift-api), not by bfloat16. Use `--torch_dtype bfloat16` in PM2 config.
-- **Speed**: ~3 tok/s on this CPU with Qwen2.5-0.5B-Instruct (bfloat16, OMP_NUM_THREADS=4).
+- **llama.cpp**: Compiled from source (conda g++ 15.2.0). The llama-server needs `LD_LIBRARY_PATH` set to find `libgomp.so.1` (conda lib). Using Q4_K_M quantization (~380MB for 0.5B, ~941MB for 1.5B).
+- **Speed**: ~5 tok/s on this CPU with Qwen2.5-0.5B-Instruct Q4_K_M (4 threads). ~2x faster than the old PyTorch/ms-swift backend.
+- **1.5B model available**: Can be switched in `run-llama-server.sh`. Expected ~2-3 tok/s with better quality.
+- **Old ms-swift backend**: Still available in `swift` conda env if needed. Run `pm2 delete swift-api && pm2 start ecosystem.config.js --only swift-api` with old config.
+- **KYSEC**: KylinOS security module blocks some `execvp` calls. Workaround: use system `ar`/`ranlib` for build, and `LIBRARY_PATH` for linking.
