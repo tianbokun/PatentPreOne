@@ -38,6 +38,7 @@ class PatentExamPipeline:
         patent: PatentDocument,
         references: list[ReferenceDocument],
         model_name: Optional[str] = None,
+        llm_timeout: int = 1800,
     ) -> PipelineState:
         self._cancelled = False
         state = PipelineState(patent=patent, references=references)
@@ -58,7 +59,7 @@ class PatentExamPipeline:
             patent,
             on_token=lambda t: self.on_token("权利要求解析", t) if self.on_token else None,
             on_phase=self.on_phase,
-            timeout=1800,
+            timeout=llm_timeout,
         )
         elapsed = time.time() - t0
         state.step_timings["权利要求解析"] = elapsed

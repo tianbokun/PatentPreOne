@@ -517,7 +517,9 @@ async def _run_exam_core(patent, references, model_name, user_id, task_id, progr
             yield msg, msg, None, None, render_step_timeline("", set())
             return
 
-    llm_manager = LLMManager(mgr.get_active())
+    active_configs = mgr.get_active()
+    llm_timeout = active_configs[0].timeout if active_configs else 1800
+    llm_manager = LLMManager(active_configs)
     pipeline = PatentExamPipeline(llm_manager, knowledge_base)
 
     event_queue: asyncio.Queue = asyncio.Queue()
@@ -566,6 +568,7 @@ async def _run_exam_core(patent, references, model_name, user_id, task_id, progr
                 patent=patent,
                 references=references,
                 model_name=model_name if model_name and model_name != "默认" else None,
+                llm_timeout=llm_timeout,
             )
             await event_queue.put(("done", pipeline_state))
 
@@ -640,6 +643,7 @@ async def _run_exam_core(patent, references, model_name, user_id, task_id, progr
                 now = time.time()
                 if (now - last_yield > 0.3) or ("\n" in token):
                     display = ''.join(c for c in token if c.isprintable() or c in '\n\r\t')
+                    display = display.replace('\u200b', '').replace('\ufeff', '')
                     display = display.replace("\n", "\n  ")
                     live_lines.append(f"📝 `{display}`")
                     token_buffer = ""
@@ -932,6 +936,12 @@ with gr.Blocks(title="专利审查智能体") as app:
                     api_edit_btn = gr.Button("🔄 更新模型", variant="secondary", scale=1)
                 api_edit_msg = gr.Textbox(label="操作结果", interactive=False)
 
+                gr.Markdown("---\n#### ⏱ LLM 超时设置")
+                with gr.Row():
+                    llm_timeout_input = gr.Number(value=1800, label="单次 LLM 调用最大等待时间（秒）", minimum=300, maximum=7200, step=60)
+                    save_timeout_btn = gr.Button("💾 保存超时", variant="secondary", scale=1)
+                save_timeout_msg = gr.Textbox(label="操作结果", interactive=False)
+
                 gr.Markdown("---\n#### 🚀 本地大模型 API")
                 with gr.Row():
                     start_api_btn = gr.Button("▶️ 启动 / 重启大模型 API", variant="primary", scale=1)
@@ -1167,6 +1177,29 @@ with gr.Blocks(title="专利审查智能体") as app:
         uid = _user_id(state)
         return update_api_config(uid, name, new_model)
 
+    def _save_timeout(state, timeout_val):
+        uid = _user_id(state)
+        mgr = get_api_manager(uid)
+        configs = mgr.get_active()
+        if not configs:
+            return "❌ 没有活跃的 API 配置"
+        cfg = configs[0]
+        timeout_val = int(timeout_val)
+        updated = APIConfig(
+            name=cfg.name, base_url=cfg.base_url, api_key=cfg.api_key,
+            model=cfg.model, is_active=cfg.is_active, timeout=timeout_val,
+        )
+        mgr.update(cfg.name, updated)
+        return f"✅ 超时已设为 {timeout_val}s"
+
+    def _load_timeout(state):
+        uid = _user_id(state)
+        mgr = get_api_manager(uid)
+        configs = mgr.get_active()
+        if configs:
+            return configs[0].timeout
+        return 1800
+
     def _refresh_model_selector(state):
         try:
             uid = _user_id(state)
@@ -1260,6 +1293,21 @@ with gr.Blocks(title="专利审查智能体") as app:
         fn=_run_diagnose,
         inputs=[diag_url, diag_key],
         outputs=diag_output,
+    )
+
+    save_timeout_btn.click(
+        fn=_save_timeout,
+        inputs=[user_state, llm_timeout_input],
+        outputs=save_timeout_msg,
+    ).then(
+        fn=_refresh_model_selector, inputs=[user_state], outputs=model_selector,
+    )
+
+    # 页面加载时读取当前超时值
+    app.load(
+        fn=_load_timeout,
+        inputs=[user_state],
+        outputs=llm_timeout_input,
     )
 
     # ---- Local LLM API Management ----
