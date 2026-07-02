@@ -2,7 +2,7 @@
 
 ## Environment
 - **Python**: 3.10 in conda env `swift`
-- **LLM**: Qwen2.5-0.5B-Instruct via **llama.cpp** (port 8000, OpenAI-compatible)
+- **LLM**: Qwen2.5-1.5B-Instruct via **llama.cpp** (port 8000, OpenAI-compatible)
 - **PM2**: Manages `patentpreone` (port 7860, Gradio) + `swift-api` (port 8000)
 - **OS**: KylinOS, no sudo, nosuid filesystem, 7.8GB RAM, no GPU, KYSEC security module
 - **Working dir**: `/home/user/公共的/dutianbo/PatentPreOne`
@@ -12,7 +12,7 @@
 - 0.5B Q4_K_M: `/home/user/公共的/dutianbo/models/Qwen2.5-0.5B-Instruct/qwen0.5b-Q4_K_M.gguf` (380MB)
 - 1.5B Q4_K_M: `/home/user/公共的/dutianbo/models/Qwen2.5-1.5B-Instruct/qwen1.5b-Q4_K_M.gguf` (941MB)
 
-**Switch model**: edit `/home/user/公共的/dutianbo/llama.cpp/run-llama-server.sh`, change the `-m` path, then `pm2 restart swift-api`.
+**Switch model**: edit `ecosystem.config.js` swift-api `args`, change the `-m` path, then `pm2 restart swift-api`.
 
 ## Key Commands
 ```bash
@@ -61,7 +61,7 @@ find /home/user/公共的/dutianbo/PatentPreOne -type d -name __pycache__ -exec 
 - `ecosystem.config.js` - PM2 configuration
 - `src/rag/embedder.py` - Embedding model: bge-base-zh-v1.5
 - `.env` - API keys (placeholder "xxx")
-- `/home/user/公共的/dutianbo/llama.cpp/run-llama-server.sh` - Wrapper script for llama.cpp server (change `-m` to switch model)
+- `ecosystem.config.js` - PM2 config with direct llama-server arguments and `LD_LIBRARY_PATH` in `env` (change `-m` arg to switch model)
 
 ## Important Notes
 - **.doc file parsing**: Uses olefile to extract WordDocument stream as UTF-16LE, then finds CJK-rich blocks (>=20% CJK ratio). No antiword/catdoc needed.
@@ -70,7 +70,7 @@ find /home/user/公共的/dutianbo/PatentPreOne -type d -name __pycache__ -exec 
 - **Memory limit**: ~2-3GB free. Keep only essential services running.
 - **Cache**: Chunks cache at `data/chunks.db`. Delete to force re-indexing.
 - **llama.cpp**: Compiled from source (conda g++ 15.2.0). The llama-server needs `LD_LIBRARY_PATH` set to find `libgomp.so.1` (conda lib). Using Q4_K_M quantization (~380MB for 0.5B, ~941MB for 1.5B).
-- **Speed**: ~5 tok/s on this CPU with Qwen2.5-0.5B-Instruct Q4_K_M (4 threads). ~2x faster than the old PyTorch/ms-swift backend.
-- **1.5B model available**: Can be switched in `run-llama-server.sh`. Expected ~2-3 tok/s with better quality.
-- **Old ms-swift backend**: Still available in `swift` conda env if needed. Run `pm2 delete swift-api && pm2 start ecosystem.config.js --only swift-api` with old config.
-- **KYSEC**: KylinOS security module blocks some `execvp` calls. Workaround: use system `ar`/`ranlib` for build, and `LIBRARY_PATH` for linking.
+- **Speed**: Qwen2.5-1.5B Q4_K_M with SIMD rebuild (AVX+SSE4.2+F16C+BMI2) + 6 threads = **5.6 tok/s** (2.5× faster than the 2.2 tok/s without SIMD). Build with `-DGGML_AVX=ON -DGGML_SSE42=ON -DGGML_F16C=ON -DGGML_BMI2=ON`.
+- **0.5B model also available**: Change `-m` path in `ecosystem.config.js` to use the 0.5B model. Would run at ~10 tok/s with the new SIMD build.
+- **Old ms-swift backend**: Still available in `swift` conda env if needed, but deprecated.
+- **KYSEC**: KylinOS security module blocks some `execvp` calls. Workaround: use system `ar`/`ranlib` for build, and `LIBRARY_PATH` for linking. Also: don't run wrapper scripts with `exec` through PM2 when `cwd` is `/tmp`; run the server binary directly in PM2 config with `LD_LIBRARY_PATH` in `env`.
