@@ -20,7 +20,7 @@ module.exports = {
     {
       name: 'swift-api',
       script: '/home/user/公共的/dutianbo/llama.cpp/build/bin/llama-server',
-      args: '-m /home/user/公共的/dutianbo/models/Qwen2.5-1.5B-Instruct/qwen1.5b-Q4_K_M.gguf --host 0.0.0.0 --port 8000 --threads 6 -c 8192 --temp 0.1 --batch-size 1024',
+      args: '-m /home/user/公共的/dutianbo/models/Qwen2.5-1.5B-Instruct/qwen1.5b-Q4_K_M.gguf --host 0.0.0.0 --port 8000 --threads 6 -c 8192 --temp 0.3 --repeat-penalty 1.15 --repeat-last-n 64 --batch-size 1024',
       interpreter: 'none',
       exec_mode: 'fork',
       env: {

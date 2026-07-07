@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import tempfile
 import json
 import time
@@ -16,8 +17,16 @@ from src.llm.config_manager import APIConfig
 from src.llm.provider_registry import ProviderRegistry
 from src.parser.patent_parser import PatentParser, PatentDocument, ReferenceDocument
 from src.pipeline.orchestrator import PatentExamPipeline
-from src.pipeline.state import PipelineState
-from src.reporter.generator import generate_html_report, generate_markdown_report
+from src.pipeline.state import PipelineState, ExamResult
+from src.formality.checker import check_patent as check_formality
+from src.formality.report import format_report as format_formality_report
+from src.formality.report import format_summary as format_formality_summary
+from src.formality.report import save_report as save_formality_report
+from src.formality.pdf_extractor import render_pdf_pages_html
+from src.proofreading.engine import run_proofreading
+from src.proofreading.report import format_report_html as format_proofreading_html
+from src.proofreading.report import serialize_report as serialize_proofreading_report
+from src.agents.quick_compare import QuickNoveltyAgent, QuickInventiveStepAgent
 
 from src.domain import ApplicationFileSet, FILE_TYPE_DEFINITIONS, FILE_TYPE_KEYS, FILE_TYPE_DISPLAY
 
@@ -45,7 +54,7 @@ except Exception as e:
 # ============================================================
 # Step Timeline Helper
 
-ALL_STEPS = ["权利要求解析", "说明书压缩", "保护客体", "实用性", "充分公开", "清楚/支持", "新颖性", "创造性"]
+ALL_STEPS = ["权利要求解析", "说明书压缩", "新颖性", "创造性", "充分公开", "保护客体", "实用性", "清楚/支持"]
 
 def render_step_timeline(current: str, completed: set, step_timings: dict[str, float] | None = None) -> str:
     nodes = ""
@@ -181,6 +190,26 @@ CUSTOM_CSS = """
 @keyframes tl-pulse {
     0%, 100% { box-shadow: 0 0 0 4px #1a73e840; }
     50% { box-shadow: 0 0 0 8px #1a73e820; }
+}
+#formality-pdf-viewer {
+    border: 1px solid #e0e0e0;
+    border-radius: 8px;
+    background: #fafafa;
+}
+#formality-left-col, #formality-right-col {
+    height: calc(100vh - 260px) !important;
+    overflow-y: auto !important;
+}
+#formality-left-col {
+    overflow-x: hidden;
+}
+.formality-proof-link:hover {
+    opacity: 0.85;
+}
+#formality-pdf-viewer [id^="formality-page-"]:target {
+    box-shadow: 0 0 0 4px #ff9800;
+    border-radius: 4px;
+    transition: box-shadow 0.3s;
 }
 """
 
@@ -478,8 +507,12 @@ def clear_references() -> str:
     return "✅ 已清空所有对比文件"
 
 
-async def _run_exam_core(patent, references, model_name, user_id, task_id, progress=gr.Progress()):
+async def _run_exam_core(patent, references, model_name, user_id, task_id,
+                         step_selection: Optional[set[str]] = None,
+                         saved_state: Optional[PipelineState] = None,
+                         progress=gr.Progress()):
     mgr = get_api_manager(user_id)
+    step_selection = step_selection or {"contrast", "sufficiency", "subject_utility", "clarity"}
 
     # LLM 健康检查：快速试探模型是否可用，避免无谓等待
     health_msg = "⏳ 正在检测 LLM 模型状态..."
@@ -562,6 +595,13 @@ async def _run_exam_core(patent, references, model_name, user_id, task_id, progr
         timings = pipeline_state.step_timings if pipeline_state else None
         return render_step_timeline(current_name, completed_steps, timings)
 
+    def _on_state_save(state: PipelineState):
+        try:
+            storage.save_pipeline_state(task_id, json.dumps(state.to_dict(), ensure_ascii=False))
+        except Exception as e:
+            logger.error("Failed to save pipeline state: %s", e)
+    pipeline.on_state_save = _on_state_save
+
     async def run_pipeline():
         nonlocal pipeline_state
         try:
@@ -570,11 +610,16 @@ async def _run_exam_core(patent, references, model_name, user_id, task_id, progr
                 references=references,
                 model_name=model_name if model_name and model_name != "默认" else None,
                 llm_timeout=llm_timeout,
+                step_selection=step_selection,
+                saved_state=saved_state,
             )
             await event_queue.put(("done", pipeline_state))
 
             # 持久化：即使页面刷新也保存结果
             try:
+                # Save final state
+                _on_state_save(pipeline_state)
+
                 html_report = generate_html_report(pipeline_state)
                 md_report = generate_markdown_report(pipeline_state)
                 report_path = os.path.join(tempfile.gettempdir(), "patent_exam_report.html")
@@ -642,11 +687,12 @@ async def _run_exam_core(patent, references, model_name, user_id, task_id, progr
                     current_name = name
                     live_lines.append(f"---\n## 🔍 审查: {name}")
                 now = time.time()
-                if (now - last_yield > 0.3) or ("\n" in token):
-                    display = ''.join(c for c in token if c.isprintable() or c in '\n\r\t')
+                # Batch tokens: flush on newline, or >=20 chars, or every 2s with >=3 chars
+                if "\n" in token_buffer or len(token_buffer) >= 20 or (now - last_yield > 2.0 and len(token_buffer) >= 3):
+                    display = ''.join(c for c in token_buffer if c.isprintable() or c in '\n\r\t')
                     display = display.replace('\u200b', '').replace('\ufeff', '')
                     display = display.replace("\n", "\n  ")
-                    live_lines.append(f"📝 `{display}`")
+                    live_lines.append(f"📝 {display}")
                     token_buffer = ""
                     elapsed = time.time() - pipeline_start
                     yield f"⏳ LLM 响应中... {name}（已运行 {elapsed:.0f}s）", flush_live(), None, None, _tl()
@@ -717,42 +763,42 @@ async def _run_exam_core(patent, references, model_name, user_id, task_id, progr
             pass
 
 
-async def run_examination(patent_file, ref_file, model_name, user_id: str, progress=gr.Progress()):
+async def run_examination(patent_file, ref_file, model_name, user_id: str,
+                          step_selection: Optional[set[str]] = None,
+                          saved_state: Optional[PipelineState] = None,
+                          task_id: Optional[str] = None,
+                          progress=gr.Progress()):
     if session.patent is None:
         yield "请先上传并解析专利文件", "等待开始...", None, None, render_step_timeline("", set())
         return
 
-    # 有文件暂存但未点击"添加"
-    if ref_file is not None:
-        fpath = _file_path(ref_file)
-        fname = os.path.basename(fpath) if fpath else "未知文件"
-        msg = f"⚠️ 对比文件「{fname}」已上传，请先点击「添加对比文件」按钮"
-        yield msg, msg, None, None, render_step_timeline("", set())
-        return
+    # Only check references/patent_file for new runs, not resume
+    if saved_state is None:
+        if ref_file is not None:
+            fpath = _file_path(ref_file)
+            fname = os.path.basename(fpath) if fpath else "未知文件"
+            msg = f"⚠️ 对比文件「{fname}」已上传，请先点击「添加对比文件」按钮"
+            yield msg, msg, None, None, render_step_timeline("", set())
+            return
 
-    # 没有任何已添加的对比文件
-    if not session.references:
-        msg = "⚠️ 请先上传并添加至少一份对比文件"
-        yield msg, msg, None, None, render_step_timeline("", set())
-        return
+        if not session.references:
+            msg = "⚠️ 请先上传并添加至少一份对比文件"
+            yield msg, msg, None, None, render_step_timeline("", set())
+            return
 
     try:
-        refs_json = json.dumps([
-            {"filename": r.filename, "raw_text": r.raw_text, "title": r.title,
-             "for_novelty": r.for_novelty, "for_inventive": r.for_inventive}
-            for r in session.references
-        ], ensure_ascii=False)
+        if task_id is None:
+            task_id = storage.create_task(
+                patent_name=session.patent.title or session.patent.filename,
+                patent_filename=session.patent.filename,
+                model_name=model_name or "",
+                user_id=user_id,
+                app_id=session.app_id,
+            )
 
-        task_id = storage.create_task(
-            patent_name=session.patent.title or session.patent.filename,
-            patent_filename=session.patent.filename,
-            model_name=model_name,
-            user_id=user_id,
-            app_id=session.app_id,
-            references_json=refs_json,
-        )
-
-        async for val in _run_exam_core(session.patent, session.references, model_name, user_id, task_id, progress):
+        async for val in _run_exam_core(session.patent, session.references, model_name, user_id,
+                                         task_id, step_selection=step_selection,
+                                         saved_state=saved_state, progress=progress):
             yield val
 
     except Exception as e:
@@ -838,6 +884,193 @@ async def retry_task_fn(task_id: str, model_name: str, user_id: str,
     except Exception as e:
         tb = traceback.format_exc()
         yield f"❌ 启动失败: {str(e)}\n\n```\n{tb}\n```", "", None, None, render_step_timeline("", set())
+
+
+def _format_quick_result(label: str, result: ExamResult) -> str:
+    if not result or not result.status:
+        return f"### {label}\n未执行\n"
+    lines = [f"### {label}", f"**状态**: {result.status}"]
+    if result.confidence:
+        lines.append(f"**置信度**: {result.confidence:.2f}")
+    if result.article:
+        lines.append(f"**法条**: {result.article}")
+    if result.reason:
+        lines.append(f"**理由**:\n{result.reason}")
+    if result.suggestions:
+        suggestions = "\n".join(f"- {s}" for s in result.suggestions)
+        lines.append(f"**建议**:\n{suggestions}")
+    if result.per_claim_results:
+        lines.append("\n---\n## 逐权利要求分析\n")
+        for ck, cr in result.per_claim_results.items():
+            status_icon = {"合规": "✅", "违规": "❌", "存疑": "⚠️", "跳过": "⏭️"}.get(cr.status, "❓")
+            lines.append(f"### {status_icon} {ck}")
+            lines.append(f"**结论**: {cr.status} (置信度 {cr.confidence:.2f})")
+            if cr.reason:
+                lines.append(f"\n{cr.reason}")
+            if cr.suggestions:
+                sug_text = "\n".join(f"- {s}" for s in cr.suggestions)
+                lines.append(f"\n**建议**:\n{sug_text}")
+            lines.append("")
+    if result.elapsed_seconds:
+        lines.append(f"\n⏱ 耗时: {result.elapsed_seconds:.1f}s")
+    return "\n\n".join(lines)
+
+
+def _flush_token_buf(buf: list[str], token_buffer: list[str]) -> None:
+    tb = token_buffer[0]
+    if not tb.strip():
+        token_buffer[0] = ""
+        return
+    clean = ''.join(c for c in tb if c.isprintable() or c in '\n\r\t')
+    clean = clean.replace('\u200b', '').replace('\ufeff', '')
+    if clean.strip():
+        clean = clean.replace("\n", "\n  ")
+        buf.append(f"📝 {clean}")
+    token_buffer[0] = ""
+
+
+async def _run_agent_and_stream(
+    agent,
+    compare_kwargs: dict,
+    live_lines: list[str],
+    token_buffer: list[str],
+    last_yield: list[float],
+    result_container: list,
+):
+    """Run agent.compare() with streaming + heartbeat. yields (status_msg, display_text).
+    Stores result in result_container[0] on completion.
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+    name = agent.agent_name
+    t0 = time.time()
+    done = False
+
+    def _on_token(tok: str):
+        queue.put_nowait(("token", tok))
+
+    compare_kwargs["on_token"] = _on_token
+
+    async def _runner():
+        try:
+            r = await agent.compare(**compare_kwargs)
+            await queue.put(("done", r))
+        except Exception as e:
+            await queue.put(("error", e))
+
+    asyncio.create_task(_runner())
+    display = "\n\n".join(live_lines)
+    yield f"⏳ 等待 LLM 响应... {name}", display
+
+    while not done:
+        try:
+            item = await asyncio.wait_for(queue.get(), timeout=3.0)
+        except asyncio.TimeoutError:
+            elapsed = time.time() - t0
+            display = "\n\n".join(live_lines)
+            yield f"⏳ LLM 响应中... {name}（已运行 {elapsed:.0f}s）", display
+            continue
+
+        if item[0] == "done":
+            result = item[1]
+            result.elapsed_seconds = time.time() - t0
+            _flush_token_buf(live_lines, token_buffer)
+            result_container.append(result)
+            done = True
+        elif item[0] == "error":
+            raise item[1]
+        elif item[0] == "token":
+            token_buffer[0] += item[1]
+            now = time.time()
+            if "\n" in token_buffer[0] or len(token_buffer[0]) >= 10 or (now - last_yield[0] > 1.0 and len(token_buffer[0]) >= 3):
+                _flush_token_buf(live_lines, token_buffer)
+                last_yield[0] = now
+                display = "\n\n".join(live_lines)
+                yield f"⏳ LLM 响应中... {name}（已运行 {time.time() - t0:.0f}s）", display
+
+
+async def quick_compare(
+    claims_text: str,
+    ref_text: str,
+    model_choice: str,
+    mode: str,
+):
+    if not claims_text.strip():
+        yield "❌ 请输入申请文件的权利要求", ""
+        return
+    if not ref_text.strip():
+        yield "❌ 请输入对比文件的权利要求", ""
+        return
+
+    llm = LLMManager(get_api_manager("").get_active())
+    model_name = model_choice or None
+    novelty_result = None
+    live_lines: list[str] = []
+    token_buffer: list[str] = [""]
+    last_yield: list[float] = [time.time()]
+    result_lines: list[str] = []
+
+    if mode in ("novelty", "both"):
+        yield "⏳ 新颖性审查中...", ""
+        live_lines.append("**📄 新颖性审查**")
+        novelty_container: list = []
+        try:
+            agent_n = QuickNoveltyAgent(llm, knowledge_base)
+            async for status_msg, display in _run_agent_and_stream(
+                agent_n,
+                dict(claims_text=claims_text, ref_text=ref_text, model_name=model_name),
+                live_lines, token_buffer, last_yield, novelty_container,
+            ):
+                yield status_msg, display
+            novelty_result = novelty_container[0]
+            result_lines.append(_format_quick_result("新颖性审查结果", novelty_result))
+            yield f"✅ 新颖性审查完成（{novelty_result.elapsed_seconds:.0f}s）", "\n\n".join(live_lines + result_lines)
+        except Exception as e:
+            result_lines.append(f"### 新颖性审查结果\n❌ 审查失败: {e}")
+            yield f"❌ 新颖性审查失败: {e}", "\n\n".join(live_lines + result_lines)
+            if mode == "novelty":
+                return
+
+    # Check if all claims lack novelty → skip inventive
+    all_novelty_violated = (
+        mode == "both" and novelty_result is not None
+        and novelty_result.status == "违规"
+        and novelty_result.per_claim_results
+        and len(novelty_result.violating_claims) == len(novelty_result.per_claim_results)
+    )
+
+    if mode == "inventive" or (mode == "both" and not all_novelty_violated):
+        live_lines.append("**💡 创造性审查**")
+        if mode == "both" and novelty_result and novelty_result.status == "违规":
+            yield "⏳ 创造性审查中（跳过已无新颖性的权利要求）...", "\n\n".join(live_lines + result_lines)
+        else:
+            yield "⏳ 创造性审查中...", "\n\n".join(live_lines + result_lines)
+        inventive_container: list = []
+        try:
+            agent_i = QuickInventiveStepAgent(llm, knowledge_base)
+            async for status_msg, display in _run_agent_and_stream(
+                agent_i,
+                dict(
+                    claims_text=claims_text, ref_text=ref_text,
+                    model_name=model_name,
+                    novelty_result=novelty_result if mode == "both" else None,
+                ),
+                live_lines, token_buffer, last_yield, inventive_container,
+            ):
+                yield status_msg, display
+            inventive_result = inventive_container[0]
+            result_lines.append(_format_quick_result("创造性审查结果", inventive_result))
+            status = "✅ 全部审查完成" if mode == "both" else f"✅ 创造性审查完成（{inventive_result.elapsed_seconds:.0f}s）"
+            yield status, "\n\n".join(live_lines + result_lines)
+        except Exception as e:
+            result_lines.append(f"### 创造性审查结果\n❌ 审查失败: {e}")
+            yield f"❌ 创造性审查失败: {e}", "\n\n".join(live_lines + result_lines)
+
+    elif mode == "both" and all_novelty_violated:
+        result_lines.append("### 创造性审查结果\n**状态**: 跳过\n**理由**: 全部权利要求不具备新颖性，无需评价创造性")
+        yield "✅ 全部审查完成（创造性已跳过）", "\n\n".join(live_lines + result_lines)
+
+    if not result_lines:
+        yield "❌ 未执行任何审查", ""
 
 
 # ============================================================
@@ -1029,7 +1262,16 @@ with gr.Blocks(title="专利审查智能体") as app:
 
                 gr.Markdown("### 步骤 3: 选择模型并开始审查")
                 model_selector = gr.Dropdown(choices=[], value=None, label="LLM 模型")
-                start_btn = gr.Button("▶️ 开始审查", variant="primary", size="lg")
+                gr.Markdown("#### 审查项目（取消勾选可跳过对应步骤）")
+                with gr.Row():
+                    step_contrast = gr.Checkbox(label="对比审查（新颖性+创造性）", value=True)
+                    step_sufficiency = gr.Checkbox(label="充分公开", value=True)
+                with gr.Row():
+                    step_subject_utility = gr.Checkbox(label="客体与实用性", value=True)
+                    step_clarity = gr.Checkbox(label="清楚/支持", value=True)
+                with gr.Row():
+                    start_btn = gr.Button("▶️ 开始审查", variant="primary", size="lg", scale=2)
+                    resume_btn = gr.Button("↩️ 继续上次审查", variant="secondary", size="lg", visible=False, scale=1)
 
                 gr.Markdown("**审查状态**：当前审查进度和阶段信息")
                 progress_info = gr.Markdown("等待开始...")
@@ -1107,6 +1349,78 @@ with gr.Blocks(title="专利审查智能体") as app:
                 - 若新颖性不通过，创造性将被跳过（符合审查实践）
                 - 审查指南知识库基于《专利审查指南（2023）》全文构建
                 """)
+
+            # ========== Tab 6: 快速比对 ==========
+            with gr.TabItem("⚡ 快速比对"):
+                gr.Markdown("### 快速新颖性/创造性比对\n直接粘贴权利要求文本进行比对，无需上传完整专利文件。")
+                with gr.Row():
+                    with gr.Column():
+                        claims_input = gr.Textbox(
+                            label="申请文件的权利要求",
+                            placeholder="粘贴申请文件的权利要求书文本...",
+                            lines=15,
+                        )
+                    with gr.Column():
+                        ref_input = gr.Textbox(
+                            label="对比文件的权利要求",
+                            placeholder="粘贴对比文件的权利要求书文本...",
+                            lines=15,
+                        )
+                with gr.Row():
+                    quick_model = gr.Dropdown(
+                        label="模型",
+                        choices=[],
+                        value="",
+                        scale=1,
+                    )
+                with gr.Row():
+                    novelty_only_btn = gr.Button("📄 新颖性审查", variant="primary", scale=1)
+                    inventive_only_btn = gr.Button("💡 创造性审查", variant="secondary", scale=1)
+                    both_btn = gr.Button("⚡ 全部审查", variant="primary", scale=1)
+                with gr.Row():
+                    quick_status = gr.Textbox(label="审查进度", value="等待开始...", interactive=False)
+                with gr.Row():
+                    quick_result = gr.Markdown("等待开始...", height=400)
+
+                quick_novelty_mode = gr.State("novelty")
+                quick_inventive_mode = gr.State("inventive")
+                quick_both_mode = gr.State("both")
+
+            with gr.TabItem("🔍 形式缺陷检查"):
+                gr.Markdown("### 发明初审形式缺陷检查\n上传完整的专利申请 PDF，自动检查 37 项形式缺陷。")
+                with gr.Row():
+                    formality_pdf = gr.File(
+                        label="上传专利申请 PDF",
+                        file_types=[".pdf"],
+                    )
+                    formality_btn = gr.Button("🔍 开始检查", variant="primary", scale=0)
+                with gr.Row():
+                    formality_status = gr.Textbox(label="状态", value="等待上传...", interactive=False)
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=55, min_width=400, elem_id="formality-left-col"):
+                        formality_pdf_viewer = gr.HTML("", label="PDF 预览", elem_id="formality-pdf-viewer")
+                    with gr.Column(scale=45, min_width=350, elem_id="formality-right-col"):
+                        formality_summary = gr.Markdown("")
+                        with gr.Tabs():
+                            with gr.TabItem("著录项目"):
+                                formality_r1 = gr.HTML("", label="著录项目检查结果", elem_id="formality-r1")
+                            with gr.TabItem("说明书"):
+                                formality_r2 = gr.HTML("", label="说明书检查结果", elem_id="formality-r2")
+                            with gr.TabItem("权利要求书"):
+                                formality_r3 = gr.HTML("", label="权利要求书检查结果", elem_id="formality-r3")
+                            with gr.TabItem("说明书附图"):
+                                formality_r4 = gr.HTML("", label="附图检查结果", elem_id="formality-r4")
+                            with gr.TabItem("其他"):
+                                formality_r5 = gr.HTML("", label="其他检查结果", elem_id="formality-r5")
+                        formality_conf_slider = gr.Slider(0.0, 1.0, 0.0, 0.05,
+                            label="置信度阈值", info="拖动滑块过滤低置信度疑似问题")
+                        with gr.Accordion("📝 文本质量检查 (疑似问题)", open=True):
+                            formality_proof = gr.HTML("")
+                with gr.Row():
+                    formality_save_btn = gr.Button("💾 保存审查报告", variant="secondary", visible=False)
+                    formality_save_status = gr.Textbox(label="", visible=False, interactive=False)
+                    formality_json_path = gr.State("")
+                    formality_state = gr.State()
 
     # ================================================================
     # Event Handlers
@@ -1479,24 +1793,68 @@ with gr.Blocks(title="专利审查智能体") as app:
         app_id = app_choice.split(" | ")[0].strip()
         return set_patent_from_app(app_id, uid)
 
-    async def _run_exam(patent_file, ref_file, model_name, state, progress=gr.Progress()):
+    async def _run_exam(patent_file, ref_file, model_name, state,
+                        step_contrast, step_sufficiency, step_subject_utility, step_clarity,
+                        progress=gr.Progress()):
         uid = _user_id(state)
         logger.info("_run_exam 触发 | patent_file=%s model=%s uid=%s session.patent=%s",
                      patent_file, model_name, uid, session.patent is not None)
+        step_selection = set()
+        if step_contrast: step_selection.add("contrast")
+        if step_sufficiency: step_selection.add("sufficiency")
+        if step_subject_utility: step_selection.add("subject_utility")
+        if step_clarity: step_selection.add("clarity")
         try:
-            async for val in run_examination(patent_file, ref_file, model_name, uid, progress=progress):
+            async for val in run_examination(patent_file, ref_file, model_name, uid,
+                                              step_selection=step_selection, progress=progress):
                 yield val
         except Exception as e:
             tb = traceback.format_exc()
             err_msg = f"❌ 未知错误: {str(e)}\n\n```\n{tb}\n```"
             yield err_msg, err_msg, None, None, render_step_timeline("", set())
 
+    async def _resume_exam(state, progress=gr.Progress()):
+        uid = _user_id(state)
+        if not uid or session.patent is None:
+            yield "请先加载专利文件", "等待开始...", None, None, render_step_timeline("", set())
+            return
+        patent_name = session.patent.title or session.patent.filename
+        task = storage.get_incomplete_task(patent_name, uid)
+        if task is None:
+            yield "没有未完成的审查任务", "等待开始...", None, None, render_step_timeline("", set())
+            return
+        state_json = storage.load_pipeline_state(task["task_id"])
+        if not state_json:
+            yield "找不到之前保存的审查进度", "等待开始...", None, None, render_step_timeline("", set())
+            return
+        try:
+            saved_state = PipelineState.from_dict(
+                json.loads(state_json),
+                patent=session.patent,
+                references=session.references,
+            )
+        except Exception as e:
+            yield f"恢复进度失败: {e}", "等待开始...", None, None, render_step_timeline("", set())
+            return
+
+        model_name = task.get("model_name", "") or None
+        async for val in run_examination(None, None, model_name, uid,
+                                          saved_state=saved_state, task_id=task["task_id"],
+                                          progress=progress):
+            yield val
+
     patent_filter_input.change(fn=_filter_patent_apps, inputs=[patent_filter_input, user_state], outputs=patent_app_dropdown)
     patent_app_dropdown.select(fn=_load_patent_app, inputs=[patent_app_dropdown, user_state], outputs=app_load_result)
     parse_btn.click(fn=parse_patent_file, inputs=patent_file, outputs=parse_result)
     ref_add_btn.click(fn=add_reference_file, inputs=[ref_file, ref_novelty, ref_inventive], outputs=ref_result).then(fn=get_reference_table, outputs=ref_table).then(fn=lambda: gr.update(value=None), outputs=ref_file)
     ref_clear_btn.click(fn=clear_references, outputs=ref_result).then(fn=lambda: [], outputs=ref_table)
-    start_btn.click(fn=_run_exam, inputs=[patent_file, ref_file, model_selector, user_state], outputs=[progress_info, live_output, report_download, report_display, step_timeline], show_progress="hidden")
+    start_btn.click(fn=_run_exam, inputs=[patent_file, ref_file, model_selector, user_state,
+                                          step_contrast, step_sufficiency, step_subject_utility, step_clarity],
+                    outputs=[progress_info, live_output, report_download, report_display, step_timeline],
+                    show_progress="hidden")
+    resume_btn.click(fn=_resume_exam, inputs=[user_state],
+                     outputs=[progress_info, live_output, report_download, report_display, step_timeline],
+                     show_progress="hidden")
 
     # ---- Reports (Tab 4) ----
     def _refresh_history(state):
@@ -1564,6 +1922,266 @@ with gr.Blocks(title="专利审查智能体") as app:
         show_progress="hidden",
     )
 
+    # ---- Resume check: show/hide resume button based on patent loaded ----
+    def _check_resume(state):
+        uid = _user_id(state)
+        if not uid or session.patent is None:
+            return gr.update(visible=False)
+        patent_name = session.patent.title or session.patent.filename
+        task = storage.get_incomplete_task(patent_name, uid)
+        if task is not None:
+            return gr.update(visible=True, value=f"↩️ 继续上次审查（{task['task_id'][:8]}...）")
+        return gr.update(visible=False)
+
+    parse_btn.click(fn=_check_resume, inputs=[user_state], outputs=resume_btn)
+    ref_add_btn.click(fn=_check_resume, inputs=[user_state], outputs=resume_btn)
+    ref_clear_btn.click(fn=_check_resume, inputs=[user_state], outputs=resume_btn)
+
+    # ---- Quick Compare (Tab 6) ----
+    def _refresh_quick_model(state):
+        uid = _user_id(state)
+        if not uid:
+            return gr.update(choices=[], value="")
+        configs = get_api_manager(uid).get_all()
+        choices = [c.name for c in configs]
+        val = configs[0].name if configs else ""
+        return gr.update(choices=choices, value=val)
+
+    app.load(fn=_refresh_quick_model, inputs=[user_state], outputs=quick_model)
+
+    novelty_only_btn.click(
+        fn=quick_compare,
+        inputs=[claims_input, ref_input, quick_model, quick_novelty_mode],
+        outputs=[quick_status, quick_result],
+        show_progress="hidden",
+    )
+    inventive_only_btn.click(
+        fn=quick_compare,
+        inputs=[claims_input, ref_input, quick_model, quick_inventive_mode],
+        outputs=[quick_status, quick_result],
+        show_progress="hidden",
+    )
+    both_btn.click(
+        fn=quick_compare,
+        inputs=[claims_input, ref_input, quick_model, quick_both_mode],
+        outputs=[quick_status, quick_result],
+        show_progress="hidden",
+    )
+
+    # ================================================================
+    # Formality Check Handler
+    # ================================================================
+
+    def _run_formality_check(pdf_file):
+        if pdf_file is None:
+            return "请先上传 PDF 文件", "", "", "", "", "", "", "", "", "", False, "", "[]"
+        path = pdf_file.name if hasattr(pdf_file, 'name') else pdf_file
+        try:
+            from src.formality.pdf_extractor import extract_from_pdf
+            patent = extract_from_pdf(path)
+
+            # ---- 形式缺陷检查 (原系统) ----
+            from src.formality.pdf_extractor import parse_request_form
+            from src.formality.checker import ALL_RULE_GROUPS, _guess_title
+            from src.formality.models import FormalityReport, ExaminationReport, CheckResult
+            request_text = patent.get("request_form") or ""
+            request = parse_request_form(request_text)
+            formality_report = FormalityReport()
+            formality_report.patent_title = request.invention_title or _guess_title(patent)
+            for category, rules in ALL_RULE_GROUPS.items():
+                cat_report = ExaminationReport()
+                for rule in rules:
+                    try:
+                        result = rule.check(patent, request)
+                    except Exception as e:
+                        result = CheckResult(
+                            rule_id=rule.rule_id, title=rule.title,
+                            passed=False, severity="error",
+                            detail=f"检查过程异常：{e}", suggestion="请人工核实",
+                        )
+                    cat_report.results.append(result)
+                    cat_report.total_checks += 1
+                    if result.passed:
+                        cat_report.passed += 1
+                    else:
+                        cat_report.failed += 1
+                    formality_report.summary.total_checks += 1
+                    if result.passed:
+                        formality_report.summary.passed += 1
+                    else:
+                        formality_report.summary.failed += 1
+                formality_report.category_reports[category] = cat_report
+            if not patent.get("request_form"):
+                formality_report.warnings.append("未找到「发明专利请求书」节，著录项目检查可能不完整")
+            if not patent.get("drawings"):
+                formality_report.warnings.append("未找到「说明书附图」节，附图相关检查跳过")
+            if not patent.get("description"):
+                formality_report.warnings.append("未找到「说明书」节，说明书相关检查跳过")
+
+            summary = format_formality_summary(formality_report)
+            status = f"✅ 检查完成：发现 {formality_report.summary.failed} 项问题（共 {formality_report.summary.total_checks} 项）" if formality_report.summary.failed else f"✅ 检查完成：全部 {formality_report.summary.total_checks} 项通过"
+            pdf_html = render_pdf_pages_html(path, scale=1.2)
+
+            cat_order = ["著录项目", "说明书", "权利要求书", "说明书附图", "其他/意识形态/摘要附图"]
+            cat_outputs = []
+            for cat in cat_order:
+                cr = formality_report.category_reports.get(cat)
+                if cr is None:
+                    cat_outputs.append("<p style='color:#999;'>未检查</p>")
+                    continue
+                cat_outputs.append(_format_category_results(cat, cr))
+
+            # ---- 文本质量检查 (新系统) ----
+            proof_report = run_proofreading(patent)
+            proof_html = format_proofreading_html(proof_report, threshold=0.0)
+            state_json = serialize_proofreading_report(proof_report)
+
+            json_path = save_formality_report(formality_report, path)
+            return (status, pdf_html, summary,
+                    cat_outputs[0], cat_outputs[1], cat_outputs[2], cat_outputs[3], cat_outputs[4],
+                    proof_html, True, f"💾 报告已保存至 {os.path.basename(json_path)}", json_path, state_json)
+        except Exception as e:
+            tb = traceback.format_exc()
+            return (f"❌ 检查失败：{e}", "", "", "", "", "", "", "", "", "", False, "", "[]")
+
+    def _format_category_results(category: str, cat_report) -> str:
+        if cat_report.failed == 0:
+            return "<p style='color:#4caf50;font-size:16px;'>✅ 全部通过</p>"
+        parts = [f"<p style='color:#e74c3c;font-weight:bold;'>发现 {cat_report.failed} 项问题</p>"]
+        for r in cat_report.results:
+            if r.passed:
+                continue
+            severity_icon = {"error": "❌", "warning": "⚠️"}.get(r.severity, "❓")
+            sev_color = {"error": "#e74c3c", "warning": "#f39c12"}.get(r.severity, "#999")
+            page_match = re.search(r'第\s*(\d+)\s*页', r.location)
+            if page_match:
+                page = page_match.group(1)
+                onclick = f" onclick='scrollLeftToPage({page})'"
+                cursor = "pointer"
+                page_hint = f"<div style='margin-top:4px;font-size:11px;color:#1a73e8;'>📄 点击跳转到第{page}页</div>"
+            else:
+                onclick = ""
+                cursor = "default"
+                page_hint = ""
+            parts.append(
+                f"<div{onclick} class='formality-proof-link' "
+                f"style='cursor:{cursor};border:1px solid #e0e0e0;border-radius:6px;padding:10px;margin:8px 0;"
+                f"border-left:4px solid {sev_color};'>"
+                f"<div style='font-weight:bold;font-size:14px;'>{severity_icon} {r.title} "
+                f"<span style='font-size:12px;color:#999;'>{r.rule_id}</span></div>"
+                f"<div style='margin-top:6px;font-size:13px;'><b>详情</b>: {r.detail}</div>"
+                f"<div style='margin-top:4px;font-size:13px;'><b>修改建议</b>: {r.suggestion}</div>"
+                f"<div style='margin-top:4px;font-size:12px;color:#666;'><b>位置</b>: {r.location}</div>"
+                f"{page_hint}"
+                f"</div>"
+            )
+        return "\n".join(parts)
+
+    def _filter_proofreading(threshold, state_json):
+        if not state_json or state_json == "[]":
+            return "<p style='color:#999;'>暂无可过滤的结果，请先运行检查</p>"
+        try:
+            data = json.loads(state_json)
+            issues = data.get("issues", [])
+            total = data.get("total_issues", len(issues))
+            if not issues:
+                # 即使无 issue 也显示诊断
+                section_chars = data.get("section_chars", {})
+                diag = _build_diag_html(section_chars, data.get("warnings", []))
+                return diag + "<p style='color:#4caf50;font-size:16px;'>✅ 未发现疑似问题</p>"
+            filtered = [i for i in issues if i.get("confidence", 0) >= threshold]
+            if not filtered:
+                section_chars = data.get("section_chars", {})
+                diag = _build_diag_html(section_chars, data.get("warnings", []))
+                return diag + f"<p style='color:#999;font-size:14px;'>置信度 ≥ {threshold*100:.0f}% 的疑似问题不存在 (原始 {total} 项被阈值过滤)</p>"
+            return _proof_html_from_dicts(filtered, threshold)
+        except Exception as e:
+            return f"<p style='color:#e74c3c;'>过滤出错: {e}</p>"
+
+    def _build_diag_html(section_chars: dict, warnings: list) -> str:
+        section_labels = {"description": "说明书", "claims": "权利要求书", "abstract": "摘要", "full_text": "全文"}
+        if not section_chars:
+            return ""
+        chars_info = []
+        for sec_id, count in section_chars.items():
+            label = section_labels.get(sec_id, sec_id)
+            chars_info.append(f"{label} {count} 字")
+        parts = [
+            f"<div style='padding:8px 12px;background:#f0f7ff;border-radius:6px;margin-bottom:8px;"
+            f"font-size:13px;color:#1a73e8;border:1px solid #cce5ff;'>"
+            f"📊 检查了 {len(section_chars)} 个章节: {' | '.join(chars_info)}"
+        ]
+        if warnings:
+            parts.append(f"<div style='margin-top:4px;font-size:12px;color:#666;'>{' | '.join(warnings[:3])}</div>")
+        parts.append("</div>")
+        return "\n".join(parts)
+
+    def _proof_html_from_dicts(issues: list, threshold: float) -> str:
+        high = [i for i in issues if i["confidence"] >= 0.8]
+        mid = [i for i in issues if 0.6 <= i["confidence"] < 0.8]
+        low = [i for i in issues if i["confidence"] < 0.6]
+        parts = [f"<p style='color:#333;font-weight:bold;font-size:14px;'>发现 {len(issues)} 项疑似问题 (置信度 ≥ {threshold*100:.0f}%)</p>"]
+        def _card(i):
+            pct = f"{i['confidence']*100:.0f}%"
+            if i["confidence"] >= 0.8:
+                border = "#e74c3c"
+            elif i["confidence"] >= 0.6:
+                border = "#f39c12"
+            else:
+                border = "#999"
+            icon = {"rule": "⚡", "statistical": "📊", "deep": "🧠"}.get(i.get("layer", ""), "❓")
+            page = i.get("page") or 1
+            return (
+                f"<div onclick='scrollLeftToPage({page})' "
+                f"style='cursor:pointer;border:1px solid #e0e0e0;border-radius:6px;padding:10px;margin:8px 0;"
+                f"border-left:4px solid {border};'>"
+                f"<div style='font-weight:bold;font-size:14px;'>{icon} 疑似{i['issue_type']} "
+                f"<span style='font-size:12px;color:#999;'>置信度 {pct}</span></div>"
+                f"<div style='margin-top:4px;font-size:12px;color:#666;'>"
+                f"[{i.get('section','')}] 第{page}页</div>"
+                f"<div style='margin-top:4px;font-size:13px;padding:4px 8px;background:#f8f8f8;"
+                f"border-radius:4px;'>原文: {i.get('original','')}</div>"
+                f"<div style='margin-top:2px;font-size:13px;color:#2e7d32;'>建议: {i.get('suggested','')}</div>"
+                f"</div>"
+            )
+        if high:
+            parts.append("<h4 style='color:#e74c3c;margin:12px 0 4px;'>较高置信度 (≥80%)</h4>")
+            for i in high:
+                parts.append(_card(i))
+        if mid:
+            parts.append("<h4 style='color:#f39c12;margin:12px 0 4px;'>中等置信度 (60-80%)</h4>")
+            for i in mid:
+                parts.append(_card(i))
+        if low:
+            parts.append("<h4 style='color:#999;margin:12px 0 4px;'>低置信度 (&lt;60%)</h4>")
+            for i in low:
+                parts.append(_card(i))
+        parts.append(
+            "<div style='margin-top:16px;padding:8px 12px;background:#fff8e1;border-radius:6px;"
+            "font-size:12px;color:#856404;border:1px solid #ffc107;'>"
+            "⚠️ 以上所有结果均为疑似问题，请人工核实后决定是否修改。</div>"
+        )
+        return "\n".join(parts)
+
+    formality_btn.click(
+        fn=_run_formality_check,
+        inputs=[formality_pdf],
+        outputs=[
+            formality_status, formality_pdf_viewer, formality_summary,
+            formality_r1, formality_r2, formality_r3, formality_r4, formality_r5,
+            formality_proof,
+            formality_save_btn, formality_save_status, formality_json_path, formality_state,
+        ],
+        show_progress="hidden",
+    )
+
+    formality_conf_slider.change(
+        fn=_filter_proofreading,
+        inputs=[formality_conf_slider, formality_state],
+        outputs=[formality_proof],
+        show_progress="hidden",
+    )
+
     # ---- Auto-login (page load) ----
     app.load(
         fn=auto_login_fn,
@@ -1576,9 +2194,24 @@ with gr.Blocks(title="专利审查智能体") as app:
         fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
     ).then(
         fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
+    ).then(
+        fn=_check_resume, inputs=[user_state], outputs=resume_btn,
+    ).then(
+        fn=_refresh_quick_model, inputs=[user_state], outputs=quick_model,
     )
 
 
 if __name__ == "__main__":
     app.queue(default_concurrency_limit=5)
-    app.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Soft(), share=False, css=CUSTOM_CSS)
+    app.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Soft(), share=False, css=CUSTOM_CSS,
+               js="""
+function scrollLeftToPage(p) {
+    const col = document.querySelector('#formality-left-col');
+    const el = document.getElementById('formality-page-' + p);
+    if (!col || !el) return;
+    col.scrollTop = el.offsetTop - 10;
+    el.style.transition = 'box-shadow 0.5s';
+    el.style.boxShadow = '0 0 0 4px #ff9800';
+    setTimeout(function() { el.style.boxShadow = 'none'; }, 2000);
+}
+""")

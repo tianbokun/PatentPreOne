@@ -19,6 +19,44 @@ class ExamResult:
     per_claim_results: dict[str, 'ExamResult'] = field(default_factory=dict)
     elapsed_seconds: float = 0.0
 
+    def to_dict(self) -> dict:
+        d = {
+            "article": self.article,
+            "status": self.status,
+            "reason": self.reason,
+            "cited_section": self.cited_section,
+            "cited_example": self.cited_example,
+            "suggestions": self.suggestions,
+            "confidence": self.confidence,
+            "reference_used": self.reference_used,
+            "examination_scope": self.examination_scope,
+            "elapsed_seconds": self.elapsed_seconds,
+        }
+        if self.per_claim_results:
+            d["per_claim_results"] = {
+                k: v.to_dict() for k, v in self.per_claim_results.items()
+            }
+        return d
+
+    @staticmethod
+    def from_dict(d: dict) -> 'ExamResult':
+        per_claim = {}
+        for k, v in d.get("per_claim_results", {}).items():
+            per_claim[k] = ExamResult.from_dict(v) if isinstance(v, dict) else ExamResult(**v)
+        return ExamResult(
+            article=d.get("article", ""),
+            status=d.get("status", "待审查"),
+            reason=d.get("reason", ""),
+            cited_section=d.get("cited_section", ""),
+            cited_example=d.get("cited_example", ""),
+            suggestions=d.get("suggestions", []),
+            confidence=d.get("confidence", 0.0),
+            reference_used=d.get("reference_used", []),
+            examination_scope=d.get("examination_scope", ""),
+            per_claim_results=per_claim,
+            elapsed_seconds=d.get("elapsed_seconds", 0.0),
+        )
+
     @property
     def compliant_claims(self) -> list[str]:
         return [k for k, v in self.per_claim_results.items() if v.status == "合规"]
@@ -115,6 +153,38 @@ class PipelineState:
 
     # 步骤耗时记录（秒）
     step_timings: dict[str, float] = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "parsed_claims": self.parsed_claims.to_dict() if self.parsed_claims else None,
+            "radar_result": self.radar_result or None,
+            "compressed_description": self.compressed_description,
+            "protected_subject": self.protected_subject.to_dict(),
+            "utility": self.utility.to_dict(),
+            "sufficiency": self.sufficiency.to_dict(),
+            "clarity_support": self.clarity_support.to_dict(),
+            "novelty": self.novelty.to_dict(),
+            "inventive_step": self.inventive_step.to_dict(),
+            "step_timings": dict(self.step_timings),
+        }
+
+    @staticmethod
+    def from_dict(d: dict, patent=None, references=None) -> 'PipelineState':
+        from src.agents.claim_parser import ParsedClaims
+        state = PipelineState(patent=patent, references=references or [])
+        pc = d.get("parsed_claims")
+        if pc:
+            state.parsed_claims = ParsedClaims.from_dict(pc)
+        state.radar_result = d.get("radar_result")
+        state.compressed_description = d.get("compressed_description", "")
+        state.protected_subject = ExamResult.from_dict(d.get("protected_subject", {}))
+        state.utility = ExamResult.from_dict(d.get("utility", {}))
+        state.sufficiency = ExamResult.from_dict(d.get("sufficiency", {}))
+        state.clarity_support = ExamResult.from_dict(d.get("clarity_support", {}))
+        state.novelty = ExamResult.from_dict(d.get("novelty", {}))
+        state.inventive_step = ExamResult.from_dict(d.get("inventive_step", {}))
+        state.step_timings = dict(d.get("step_timings", {}))
+        return state
 
     def all_results(self) -> list[tuple[str, ExamResult]]:
         return [

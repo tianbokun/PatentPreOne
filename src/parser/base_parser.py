@@ -47,7 +47,7 @@ class BaseParser:
                 capture_output=True, text=True, timeout=30,
             )
             if r.returncode == 0 and r.stdout.strip():
-                return r.stdout
+                return r.stdout.replace('\r\n', '\n').replace('\r', '\n')
         except Exception:
             pass
 
@@ -59,7 +59,7 @@ class BaseParser:
                 capture_output=True, text=True, timeout=30,
             )
             if r.returncode == 0 and r.stdout.strip():
-                return r.stdout
+                return r.stdout.replace('\r\n', '\n').replace('\r', '\n')
         except Exception:
             pass
 
@@ -91,7 +91,7 @@ class BaseParser:
                         pieces.append(b)
             ole.close()
             if pieces:
-                return "\n".join(pieces)
+                return "\n".join(pieces).replace('\r\n', '\n').replace('\r', '\n')
         except Exception:
             pass
         import chardet
@@ -117,7 +117,7 @@ class BaseParser:
         if best_text:
             cjk = sum(1 for c in best_text if '\u4e00' <= c <= '\u9fff')
             if cjk / max(len(best_text), 1) > 0.01:
-                return best_text
+                return best_text.replace('\r\n', '\n').replace('\r', '\n')
 
         raise ValueError(
             f"无法提取 .doc 文件内容: {os.path.basename(filepath)}。"
@@ -134,6 +134,22 @@ class BaseParser:
         import xml.etree.ElementTree as ET
         tree = ET.parse(filepath)
         root = tree.getroot()
+
+        # Check if this is a claims XML with <claim num="N"> elements
+        claims = root.findall('.//claim')
+        if claims:
+            numbered = []
+            for claim in claims:
+                num = claim.get('num', '')
+                texts = []
+                for ct in claim.iter('claim-text'):
+                    if ct.text and ct.text.strip():
+                        texts.append(ct.text.strip())
+                if texts:
+                    numbered.append(f"{num}. {' '.join(texts)}")
+            if numbered:
+                return '\n'.join(numbered)
+
         texts = []
         for elem in root.iter():
             if elem.text and elem.text.strip():

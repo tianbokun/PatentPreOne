@@ -35,7 +35,7 @@ class TaskManager:
                 )
             """)
             # Migrations for old schema
-            for col in ("live_output", "user_id", "app_id", "references_json", "report_html"):
+            for col in ("live_output", "user_id", "app_id", "references_json", "report_html", "pipeline_state_json"):
                 try:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT DEFAULT ''")
                 except sqlite3.OperationalError:
@@ -122,6 +122,35 @@ class TaskManager:
                 "UPDATE tasks SET live_output=? WHERE task_id=?",
                 (text[:5000], task_id),
             )
+
+    # ---- Checkpoint / Resume ----
+
+    def save_pipeline_state(self, task_id: str, state_json: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE tasks SET pipeline_state_json=? WHERE task_id=?",
+                (state_json, task_id),
+            )
+
+    def load_pipeline_state(self, task_id: str) -> Optional[str]:
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT pipeline_state_json FROM tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if row and row[0]:
+                return row[0]
+            return None
+
+    def get_incomplete_task(self, patent_name: str, user_id: str) -> Optional[dict]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE patent_name=? AND user_id=? AND status='running' ORDER BY created_at DESC LIMIT 1",
+                (patent_name, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return dict(row)
 
     @staticmethod
     def summarize_results(results: list[dict]) -> str:
