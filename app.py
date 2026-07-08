@@ -220,6 +220,9 @@ CUSTOM_CSS = """
     white-space: normal !important;
     word-break: break-word;
 }
+#formality-right-col {
+    flex-wrap: nowrap !important;
+}
 #formality-diag {
     margin: 8px 0;
     padding: 8px 12px;
@@ -228,6 +231,8 @@ CUSTOM_CSS = """
     border: 1px solid #cce5ff;
     font-size: 13px;
     color: #1a73e8;
+    width: 100%;
+    box-sizing: border-box;
 }
 """
 
@@ -1419,6 +1424,9 @@ with gr.Blocks(title="专利审查智能体") as app:
                         formality_pdf_viewer = gr.HTML("", label="PDF 预览", elem_id="formality-pdf-viewer")
                     with gr.Column(scale=45, min_width=350, elem_id="formality-right-col"):
                         formality_summary = gr.Markdown("")
+                        formality_conf_slider = gr.Slider(0.0, 1.0, 0.0, 0.05,
+                            label="置信度阈值", info="拖动滑块过滤低置信度疑似问题")
+                        formality_diag = gr.Markdown("", elem_id="formality-diag")
                         with gr.Tabs():
                             with gr.TabItem("著录项目"):
                                 formality_r1 = gr.HTML("", label="著录项目检查结果", elem_id="formality-r1")
@@ -1430,10 +1438,6 @@ with gr.Blocks(title="专利审查智能体") as app:
                                 formality_r4 = gr.HTML("", label="附图检查结果", elem_id="formality-r4")
                             with gr.TabItem("其他"):
                                 formality_r5 = gr.HTML("", label="其他检查结果", elem_id="formality-r5")
-                        formality_conf_slider = gr.Slider(0.0, 1.0, 0.0, 0.05,
-                            label="置信度阈值", info="拖动滑块过滤低置信度疑似问题")
-                        formality_diag = gr.Markdown("", elem_id="formality-diag")
-                        formality_proof = gr.HTML("", elem_id="formality-proof-table")
                 with gr.Row():
                     formality_save_btn = gr.Button("💾 保存审查报告", variant="secondary", visible=False)
                     formality_save_status = gr.Textbox(label="", visible=False, interactive=False)
@@ -2001,41 +2005,26 @@ with gr.Blocks(title="专利审查智能体") as app:
             parts.append(f"*{' | '.join(report.warnings[:3])}*")
         return "\n\n".join(parts)
 
-    def _issues_to_html(issues, threshold=0.0):
-        """将过滤后的 ProofreadingIssue 列表转为 HTML 表格字符串。"""
-        rows_html = []
+    def _issues_to_md(issues, threshold=0.0):
+        """将过滤后的 ProofreadingIssue 列表转为 Markdown 表格字符串。"""
         layer_map = {"rule": "规则", "statistical": "统计", "deep": "深度"}
         filtered = [i for i in issues if i.confidence >= threshold]
+        if not filtered:
+            return "_当前阈值下无匹配问题_"
+        rows = ["| 置信度 | 类型 | 章节 | 页码 | 原文节选 | 建议 |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- |"]
         for i in filtered:
             pct = f"{i.confidence*100:.0f}%"
             layer_label = layer_map.get(i.layer, "未知")
             issue_label = f"{layer_label}-疑似{i.issue_type}"
             orig = i.original.replace("\n", " ")[:60]
             sugg = i.suggested.replace("\n", " ")[:60]
-            rows_html.append(
-                f"<tr><td>{pct}</td><td>{issue_label}</td><td>{i.section}</td>"
-                f"<td>{i.page}</td><td>{orig}</td><td>{sugg}</td></tr>"
-            )
-        if not rows_html:
-            return "<p style='color:#999;padding:12px;'>当前阈值下无匹配问题</p>"
-        return (
-            "<div style='max-height:500px;overflow-y:auto;border:1px solid #ddd;border-radius:6px;'>"
-            "<table style='width:100%;border-collapse:collapse;font-size:13px;'>"
-            "<thead><tr style='background:#f5f5f5;position:sticky;top:0;'>"
-            "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>置信度</th>"
-            "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>类型</th>"
-            "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>章节</th>"
-            "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>页码</th>"
-            "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>原文节选</th>"
-            "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>建议</th>"
-            "</tr></thead><tbody>"
-            f"{''.join(rows_html)}"
-            "</tbody></table></div>"
-        )
+            rows.append(f"| {pct} | {issue_label} | {i.section} | {i.page} | {orig} | {sugg} |")
+        return "\n".join(rows)
 
     def _run_formality_check(pdf_file):
         if pdf_file is None:
-            return "请先上传 PDF 文件", "", "", "", "", "", "", "", "", "", "", False, "", "[]"
+            return "请先上传 PDF 文件", "", "", "", "", "", "", "", "", False, "", "", "[]"
         path = pdf_file.name if hasattr(pdf_file, 'name') else pdf_file
         try:
             from src.formality.pdf_extractor import extract_from_pdf
@@ -2096,7 +2085,8 @@ with gr.Blocks(title="专利审查智能体") as app:
             proof_report = run_proofreading(patent)
             state_json = serialize_proofreading_report(proof_report)
             diag_md = _make_diag_md(proof_report)
-            proof_html = _issues_to_html(proof_report.issues, threshold=0.0)
+            proof_md = _issues_to_md(proof_report.issues, threshold=0.0)
+            combined_md = diag_md + "\n\n" + proof_md if proof_md else diag_md
 
             with open("/tmp/proof_debug.json", "w", encoding="utf-8") as _f:
                 _f.write(state_json)
@@ -2104,10 +2094,12 @@ with gr.Blocks(title="专利审查智能体") as app:
             json_path = save_formality_report(formality_report, path)
             return (status, pdf_html, summary,
                     cat_outputs[0], cat_outputs[1], cat_outputs[2], cat_outputs[3], cat_outputs[4],
-                    diag_md, proof_html, True, f"💾 报告已保存至 {os.path.basename(json_path)}", json_path, state_json)
+                    combined_md, True, f"💾 报告已保存至 {os.path.basename(json_path)}", json_path, state_json)
         except Exception as e:
             tb = traceback.format_exc()
-            return (f"❌ 检查失败：{e}", "", "", "", "", "", "", "", "", "", "", False, "", "[]")
+            with open("/tmp/formality_error.log", "w", encoding="utf-8") as _ef:
+                _ef.write(tb)
+            return (f"❌ 检查失败：{e}", "", "", "", "", "", "", "", "", False, "", "", "[]")
 
     def _format_category_results(category: str, cat_report) -> str:
         if cat_report.failed == 0:
@@ -2155,15 +2147,16 @@ with gr.Blocks(title="专利审查智能体") as app:
 
     def _filter_proofreading(threshold, state_json):
         if not state_json or state_json == "[]":
-            return "", ""
+            return ""
         try:
             data = json.loads(state_json)
             diag = _build_diag_md(data.get("section_chars", {}), data.get("warnings", []))
             issues = data.get("issues", [])
             if not issues:
-                return diag, "<p style='color:#999;padding:12px;'>当前阈值下无匹配问题</p>"
+                return diag + "\n\n_当前阈值下无匹配问题_" if diag else "_当前阈值下无匹配问题_"
             layer_map = {"rule": "规则", "statistical": "统计", "deep": "深度"}
-            rows_html = []
+            rows = ["| 置信度 | 类型 | 章节 | 页码 | 原文节选 | 建议 |",
+                    "| :--- | :--- | :--- | :--- | :--- | :--- |"]
             for i in issues:
                 if i.get("confidence", 0) < threshold:
                     continue
@@ -2172,27 +2165,11 @@ with gr.Blocks(title="专利审查智能体") as app:
                 issue_label = f"{layer_label}-疑似{i.get('issue_type','')}"
                 orig = i.get("original","").replace("\n", " ")[:60]
                 sugg = i.get("suggested","").replace("\n", " ")[:60]
-                rows_html.append(
-                    f"<tr><td>{pct}</td><td>{issue_label}</td><td>{i.get('section','')}</td>"
-                    f"<td>{i.get('page',1)}</td><td>{orig}</td><td>{sugg}</td></tr>"
-                )
-            table = (
-                "<div style='max-height:500px;overflow-y:auto;border:1px solid #ddd;border-radius:6px;'>"
-                "<table style='width:100%;border-collapse:collapse;font-size:13px;'>"
-                "<thead><tr style='background:#f5f5f5;position:sticky;top:0;'>"
-                "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>置信度</th>"
-                "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>类型</th>"
-                "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>章节</th>"
-                "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>页码</th>"
-                "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>原文节选</th>"
-                "<th style='padding:8px 10px;text-align:left;border-bottom:2px solid #ddd;white-space:nowrap;'>建议</th>"
-                "</tr></thead><tbody>"
-                f"{''.join(rows_html)}"
-                "</tbody></table></div>"
-            )
-            return diag, table
+                rows.append(f"| {pct} | {issue_label} | {i.get('section','')} | {i.get('page',1)} | {orig} | {sugg} |")
+            table = "\n".join(rows)
+            return diag + "\n\n" + table if diag else table
         except Exception as e:
-            return f"❌ 过滤出错: {e}", ""
+            return f"❌ 过滤出错: {e}"
 
     formality_btn.click(
         fn=_run_formality_check,
@@ -2200,7 +2177,7 @@ with gr.Blocks(title="专利审查智能体") as app:
         outputs=[
             formality_status, formality_pdf_viewer, formality_summary,
             formality_r1, formality_r2, formality_r3, formality_r4, formality_r5,
-            formality_diag, formality_proof,
+            formality_diag,
             formality_save_btn, formality_save_status, formality_json_path, formality_state,
         ],
         show_progress="hidden",
@@ -2209,7 +2186,7 @@ with gr.Blocks(title="专利审查智能体") as app:
     formality_conf_slider.input(
         fn=_filter_proofreading,
         inputs=[formality_conf_slider, formality_state],
-        outputs=[formality_diag, formality_proof],
+        outputs=[formality_diag],
         show_progress="hidden",
     )
 
