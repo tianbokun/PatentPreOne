@@ -20,6 +20,9 @@ data/applications/
 data/vector_store/
 data/test_cases/
 
+# Uploaded case files (stored locally, not tracked by git)
+data/case_files/
+
 # Logs
 logs/
 *.log
@@ -39,6 +42,16 @@ Thumbs.db
 
 # PM2
 ecosystem.config.js
+
+# Qt app screenshots
+qt_screenshot*.png
+qt/*.png
+
+# Case manager local DB
+data/cases.db
+
+# OpenCode config
+.opencode/
 
 # Manual test cases (not tracked)
 manual_test_cases/

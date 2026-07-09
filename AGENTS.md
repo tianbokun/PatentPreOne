@@ -52,6 +52,16 @@ bash /home/user/公共的/dutianbo/monitor_llm.sh watch
 find /home/user/公共的/dutianbo/PatentPreOne -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null
 ```
 
+## New Module: 预审案件管理 (case_manager)
+- Path-based file management (no file copy). Added as Tab 1.
+- DB: `data/cases.db` — tables `cases`, `case_files`
+- `src/case_manager/models.py` — `Case`, `CaseFile` dataclasses
+- `src/case_manager/db.py` — `CaseRepo` (CRUD, sort by name/date, file path registration)
+- `src/case_manager/preview.py` — Word (mammoth for .docx, olefile for .doc) / PDF preview
+- `src/case_manager/template.py` — Stub `TemplateManager` (预留语段模板)
+- `src/case_manager/ai_interface.py` — Stub `AIAssist` (预留AI辅助)
+- Requirements: `mammoth>=1.6.0`
+
 ## Key Files
 - `src/parser/base_parser.py` - File parsing (PDF, .doc, .docx, .txt). .doc uses olefile UTF-16LE block extraction.
 - `src/parser/patent_parser.py` - Patent document structure parsing

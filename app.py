@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import tempfile
 import json
 import time
@@ -26,6 +27,9 @@ from src.formality.pdf_extractor import render_pdf_pages_html
 from src.proofreading.engine import run_proofreading
 from src.proofreading.report import serialize_report as serialize_proofreading_report
 from src.agents.quick_compare import QuickNoveltyAgent, QuickInventiveStepAgent
+from src.chat.engine import ChatEngine
+from src.case_manager.db import CaseRepo
+from src.case_manager.preview import preview_doc, preview_pdf
 
 from src.domain import ApplicationFileSet, FILE_TYPE_DEFINITIONS, FILE_TYPE_KEYS, FILE_TYPE_DISPLAY
 
@@ -36,6 +40,14 @@ from app.application.api_config_service import add_config as add_api_config
 from app.application.api_config_service import remove_config as remove_api_config
 from app.application.api_config_service import update_config as update_api_config
 from app.application.api_config_service import test_connection, diagnose_connection, get_choices as get_api_choices
+
+# AI 对话取消事件（模块级别，跨事件通信用）
+_chat_cancel_event: asyncio.Event | None = None
+
+def _chat_stop():
+    global _chat_cancel_event
+    if _chat_cancel_event and not _chat_cancel_event.is_set():
+        _chat_cancel_event.set()
 
 # Mark orphaned running tasks as failed (server restart)
 try:
@@ -233,6 +245,13 @@ CUSTOM_CSS = """
     color: #1a73e8;
     width: 100%;
     box-sizing: border-box;
+}
+
+#chat-tab .chatbot-container {
+    min-height: 400px;
+}
+#chat-tab textarea {
+    min-height: 60px;
 }
 """
 
@@ -1099,8 +1118,8 @@ async def quick_compare(
 # ============================================================
 # Build Gradio Interface
 # ============================================================
-with gr.Blocks(title="专利审查智能体") as app:
-    gr.Markdown("# 📋 基于大模型的专利审查智能体")
+with gr.Blocks(title="IP预审智能系统") as app:
+    gr.Markdown("# 📋 IP预审智能系统")
 
     # ---- State ----
     user_state = gr.State()
@@ -1108,7 +1127,7 @@ with gr.Blocks(title="专利审查智能体") as app:
     # ========== Login Section (保留下层组件结构，但默认隐藏) ==========
     with gr.Column(visible=False, elem_id="login_section") as login_section:
         gr.HTML("""<div class="login-brand">
-            <h1>📋 基于大模型的专利审查智能体</h1>
+            <h1>📋 IP预审智能系统</h1>
             <p class="login-subtitle">登录以开始使用</p>
         </div>""")
         login_mode = gr.Radio(["登录", "注册"], value="登录", label="", elem_id="login_tabs")
@@ -1142,12 +1161,81 @@ with gr.Blocks(title="专利审查智能体") as app:
     # ========== Main Content ==========
     with gr.Column(visible=True, elem_id="main_content") as main_content:
         with gr.Row():
-            gr.Markdown("### 专利审查智能体")
+            gr.Markdown("### IP预审智能系统")
             logout_btn = gr.Button("🚪 退出登录", variant="stop", scale=0, min_width=120, visible=False)
         user_greeting = gr.Markdown("", visible=False)
 
         with gr.Tabs():
-            # ========== Tab 1: API 管理 ==========
+            # ========== Tab 1: 预审案件管理 ==========
+            with gr.TabItem("📋 预审案件"):
+                gr.Markdown("### 预审案件管理")
+                case_msg = gr.Markdown("")
+                with gr.Row():
+                    new_case_name_input = gr.Textbox(
+                        label="新建案件", placeholder="输入案件名称...", scale=3,
+                    )
+                    create_case_btn = gr.Button("📁 新建", variant="primary", scale=1)
+                    delete_case_btn = gr.Button("🗑 删除", variant="stop", scale=1)
+                    refresh_btn = gr.Button("🔄 刷新", scale=1)
+                    case_sort = gr.Dropdown(
+                        choices=["修改日期↓", "修改日期↑", "创建日期↓", "创建日期↑", "名称↑", "名称↓"],
+                        value="修改日期↓", label="排序", scale=1,
+                    )
+                case_list = gr.Dataframe(
+                    headers=["案件名称", "状态", "创建日期", "修改日期"],
+                    value=[], interactive=False, label="点击行选择案件",
+                    elem_id="case-list",
+                )
+                case_list_ids = gr.State([])
+                selected_case_id = gr.State("")
+                with gr.Accordion("📂 案件详情", open=True):
+                    with gr.Row(equal_height=False):
+                        with gr.Column(scale=1):
+                            detail_case_name = gr.Textbox(label="案件名称")
+                            detail_status = gr.Dropdown(
+                                choices=["进行中", "已完成", "已结案"],
+                                value="进行中", label="状态",
+                            )
+                            save_detail_btn = gr.Button("💾 保存修改", variant="primary")
+                        with gr.Column(scale=2):
+                            gr.Markdown("**📎 必备文件**")
+                            gr.Markdown("**申请人合并 PDF**")
+                            with gr.Row():
+                                pdf_path = gr.Textbox(label="路径", scale=4, interactive=False)
+                                pdf_upload = gr.UploadButton("📂 选择文件", scale=1, size="sm", file_types=[".pdf"], file_count="single")
+                                pdf_prev_btn = gr.Button("预览", scale=1, size="sm")
+                                pdf_del_btn = gr.Button("移除", scale=1, size="sm")
+                            gr.Markdown("**申请人形式检查 Word**")
+                            with gr.Row():
+                                word_path = gr.Textbox(label="路径", scale=4, interactive=False)
+                                word_upload = gr.UploadButton("📂 选择文件", scale=1, size="sm", file_types=[".doc", ".docx"], file_count="single")
+                                word_prev_btn = gr.Button("预览", scale=1, size="sm")
+                                word_del_btn = gr.Button("移除", scale=1, size="sm")
+                            gr.Markdown("---\n**📎 可选文件**")
+                            gr.Markdown("**预审员第一次答复 Word**")
+                            with gr.Row():
+                                fr_path = gr.Textbox(label="路径", scale=4, interactive=False)
+                                fr_upload = gr.UploadButton("📂 选择文件", scale=1, size="sm", file_types=[".docx"], file_count="single")
+                                fr_prev_btn = gr.Button("预览", scale=1, size="sm")
+                                fr_del_btn = gr.Button("移除", scale=1, size="sm")
+                            gr.Markdown("**申请人对于答复的反驳 PDF**")
+                            with gr.Row():
+                                rebuttal_path = gr.Textbox(label="路径", scale=4, interactive=False)
+                                rebuttal_upload = gr.UploadButton("📂 选择文件", scale=1, size="sm", file_types=[".pdf"], file_count="single")
+                                rebuttal_prev_btn = gr.Button("预览", scale=1, size="sm")
+                                rebuttal_del_btn = gr.Button("移除", scale=1, size="sm")
+                            gr.Markdown("**预审员二次答复 Word**")
+                            with gr.Row():
+                                sr_path = gr.Textbox(label="路径", scale=4, interactive=False)
+                                sr_upload = gr.UploadButton("📂 选择文件", scale=1, size="sm", file_types=[".docx"], file_count="single")
+                                sr_prev_btn = gr.Button("预览", scale=1, size="sm")
+                                sr_del_btn = gr.Button("移除", scale=1, size="sm")
+                with gr.Accordion("🔍 文件预览", open=False):
+                    case_preview = gr.HTML("请选择一个文件进行预览")
+                with gr.Accordion("🧩 语段模板 / AI 辅助（开发中）", open=False):
+                    gr.Markdown("功能开发中，敬请期待")
+
+            # ========== Tab 2: API 管理 ==========
             with gr.TabItem("🔌 API 管理"):
                 gr.Markdown("### 管理 LLM API 配置")
                 gr.Markdown("支持任意兼容 OpenAI SDK 格式的 API（DeepSeek / GPT / Qwen / 本地部署等）。")
@@ -1192,6 +1280,9 @@ with gr.Blocks(title="专利审查智能体") as app:
                     api_edit_model = gr.Textbox(label="新模型名称", placeholder="deepseek-chat", scale=2)
                     api_edit_btn = gr.Button("🔄 更新模型", variant="secondary", scale=1)
                 api_edit_msg = gr.Textbox(label="操作结果", interactive=False)
+                with gr.Row():
+                    api_toggle_btn = gr.Button("🔁 切换启用/禁用", variant="secondary", scale=1)
+                api_toggle_msg = gr.Textbox(label="操作结果", interactive=False)
 
                 gr.Markdown("---\n#### ⏱ LLM 超时设置")
                 with gr.Row():
@@ -1211,7 +1302,7 @@ with gr.Blocks(title="专利审查智能体") as app:
                 with gr.Row():
                     refresh_providers_btn = gr.Button("🔄 测试所有提供商", variant="secondary", scale=1)
 
-            # ========== Tab 2: 申请管理 ==========
+            # ========== Tab 3: 申请管理 ==========
             with gr.TabItem("📁 申请管理"):
                 gr.Markdown("### 创建新申请")
                 with gr.Row():
@@ -1247,7 +1338,7 @@ with gr.Blocks(title="专利审查智能体") as app:
                     delete_app_btn = gr.Button("🗑️ 删除", variant="stop", scale=1)
                 app_msg = gr.Textbox(label="操作结果", interactive=False)
 
-            # ========== Tab 3: 专利审查 ==========
+            # ========== Tab 4: 专利审查 ==========
             with gr.TabItem("📄 专利审查"):
                 gr.Markdown("### 步骤 1: 选择或上传专利文件")
                 gr.Markdown("从申请库选择（可选下方筛选）：")
@@ -1307,7 +1398,7 @@ with gr.Blocks(title="专利审查智能体") as app:
                 report_download = gr.File(label="下载 HTML 报告", visible=False)
                 report_display = gr.HTML(label="审查报告", value="<p style='color:gray;'>审查完成后将在此显示报告。</p>", height=600, elem_id="report_display")
 
-            # ========== Tab 4: 报告 ==========
+            # ========== Tab 5: 报告 ==========
             with gr.TabItem("📊 报告"):
                 gr.Markdown("### 📋 历史审查记录")
                 with gr.Row():
@@ -1346,7 +1437,7 @@ with gr.Blocks(title="专利审查智能体") as app:
                 retry_live_output = gr.Markdown("等待开始...", height=400, elem_id="live_output")
                 retry_report_download = gr.File(label="下载 HTML 报告", visible=False)
 
-            # ========== Tab 5: 使用说明 ==========
+            # ========== Tab 6: 使用说明 ==========
             with gr.TabItem("📖 使用说明"):
                 gr.Markdown("""
                 ## 使用说明
@@ -1373,7 +1464,7 @@ with gr.Blocks(title="专利审查智能体") as app:
                 - 审查指南知识库基于《专利审查指南（2023）》全文构建
                 """)
 
-            # ========== Tab 6: 快速比对 ==========
+            # ========== Tab 7: 快速比对 ==========
             with gr.TabItem("⚡ 快速比对"):
                 gr.Markdown("### 快速新颖性/创造性比对\n直接粘贴权利要求文本进行比对，无需上传完整专利文件。")
                 with gr.Row():
@@ -1443,6 +1534,18 @@ with gr.Blocks(title="专利审查智能体") as app:
                     formality_save_status = gr.Textbox(label="", visible=False, interactive=False)
                     formality_json_path = gr.State("")
                     formality_state = gr.State()
+
+            with gr.TabItem("💬 AI 对话", elem_id="chat-tab"):
+                gr.Markdown("### 与 AI 自由对话")
+                chatbot = gr.Chatbot(value=[], label="对话记录", height=500)
+                with gr.Row():
+                    chat_input = gr.Textbox(label="输入消息", placeholder="输入你的问题...", scale=8)
+                    chat_send_btn = gr.Button("发送", variant="primary", scale=1)
+                    chat_stop_btn = gr.Button("⏹ 停止", variant="stop", scale=1)
+                    chat_clear_btn = gr.Button("清空", variant="secondary", scale=1)
+                with gr.Row():
+                    chat_model_selector = gr.Dropdown(label="模型", scale=2)
+                    chat_status = gr.Markdown("等待输入...", scale=3)
 
     # ================================================================
     # Event Handlers
@@ -1565,12 +1668,38 @@ with gr.Blocks(title="专利审查智能体") as app:
         except Exception:
             return gr.update()
 
+    def _refresh_chat_model(state):
+        uid = _user_id(state)
+        if not uid:
+            return gr.update(choices=[], value=None)
+        configs = get_api_manager(uid).get_all()
+        choices = [c.name for c in configs]
+        return gr.update(choices=choices, value=choices[0] if choices else None)
+
+    def _toggle_api_active(state, name):
+        uid = _user_id(state)
+        if not name:
+            return "❌ 请选择配置", list_configs(uid)
+        mgr = get_api_manager(uid)
+        cfg = mgr.get_by_name(name)
+        if not cfg:
+            return "❌ 未找到配置", list_configs(uid)
+        updated = APIConfig(
+            name=cfg.name, base_url=cfg.base_url, api_key=cfg.api_key,
+            model=cfg.model, is_active=not cfg.is_active, timeout=cfg.timeout,
+        )
+        mgr.update(name, updated)
+        status = "启用" if updated.is_active else "禁用"
+        return f"✅ {name} → {status}", list_configs(uid)
+
     refresh_btn.click(fn=_refresh_api, inputs=[user_state], outputs=api_table).then(
         fn=_refresh_model_selector, inputs=[user_state], outputs=model_selector,
     ).then(
         fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
     ).then(
         fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
+    ).then(
+        fn=_refresh_chat_model, inputs=[user_state], outputs=chat_model_selector,
     )
     api_add_btn.click(
         fn=_add_api,
@@ -1582,6 +1711,8 @@ with gr.Blocks(title="专利审查智能体") as app:
         fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
     ).then(
         fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
+    ).then(
+        fn=_refresh_chat_model, inputs=[user_state], outputs=chat_model_selector,
     )
     api_delete_btn.click(fn=_remove_api, inputs=[user_state, api_delete_name], outputs=api_table).then(
         fn=_refresh_model_selector, inputs=[user_state], outputs=model_selector,
@@ -1589,6 +1720,8 @@ with gr.Blocks(title="专利审查智能体") as app:
         fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
     ).then(
         fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
+    ).then(
+        fn=_refresh_chat_model, inputs=[user_state], outputs=chat_model_selector,
     )
     api_edit_btn.click(
         fn=_edit_api,
@@ -1600,6 +1733,21 @@ with gr.Blocks(title="专利审查智能体") as app:
         fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
     ).then(
         fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
+    ).then(
+        fn=_refresh_chat_model, inputs=[user_state], outputs=chat_model_selector,
+    )
+    api_toggle_btn.click(
+        fn=_toggle_api_active,
+        inputs=[user_state, api_edit_dropdown],
+        outputs=[api_toggle_msg, api_table],
+    ).then(
+        fn=_refresh_model_selector, inputs=[user_state], outputs=model_selector,
+    ).then(
+        fn=_refresh_edit_dropdown, inputs=[user_state], outputs=api_edit_dropdown,
+    ).then(
+        fn=_refresh_retry_model_dropdown, inputs=[user_state], outputs=retry_model_dropdown,
+    ).then(
+        fn=_refresh_chat_model, inputs=[user_state], outputs=chat_model_selector,
     )
     async def _test_and_fetch(name, url, key):
         msg, models = await test_connection(name, url, key)
@@ -2171,6 +2319,105 @@ with gr.Blocks(title="专利审查智能体") as app:
         except Exception as e:
             return f"❌ 过滤出错: {e}"
 
+    async def _chat_respond(message, history, state, model_name):
+        if not message or not message.strip():
+            yield history, gr.update(value=""), "等待输入..."
+            return
+        uid = _user_id(state)
+        if not uid:
+            history.append({"role": "assistant", "content": "请先登录。"})
+            yield history, gr.update(value=""), ""
+            return
+        mgr = get_api_manager(uid)
+        if model_name:
+            cfg = mgr.get_by_name(model_name)
+            if not cfg:
+                history.append({"role": "assistant", "content": f"❌ 模型 '{model_name}' 不存在，请重新选择。"})
+                yield history, gr.update(value=""), ""
+                return
+            configs = [cfg]
+        else:
+            configs = mgr.get_active()
+        if not configs:
+            history.append({"role": "assistant", "content": "❌ 没有可用的 API 配置，请先前往「API 管理」添加。"})
+            yield history, gr.update(value=""), ""
+            return
+
+        llm_manager = LLMManager(configs)
+        engine = ChatEngine(llm_manager)
+
+        processed = message
+        for hook in engine.hooks:
+            processed = hook.on_user_message(processed)
+        if not processed:
+            yield history, gr.update(value=""), ""
+            return
+
+        history.append({"role": "user", "content": processed})
+        history.append({"role": "assistant", "content": ""})
+        yield history, gr.update(value=""), "⏳ 思考中（0s）"
+
+        global _chat_cancel_event
+        _chat_cancel_event = asyncio.Event()
+
+        queue: asyncio.Queue = asyncio.Queue()
+        t0 = time.time()
+        done = False
+        full = ""
+
+        async def stream_task():
+            nonlocal full
+            try:
+                async for token in engine.chat_stream(history):
+                    if _chat_cancel_event and _chat_cancel_event.is_set():
+                        await queue.put(("cancel",))
+                        return
+                    full += token
+                    history[-1]["content"] = full
+                    await queue.put(("token",))
+                await queue.put(("done",))
+            except Exception:
+                tb = traceback.format_exc()
+                with open("/tmp/chat_error.log", "w", encoding="utf-8") as f:
+                    f.write(tb)
+                await queue.put(("error", tb))
+
+        async def heartbeat():
+            while not done:
+                await asyncio.sleep(1)
+                await queue.put(("elapsed",))
+
+        stream = asyncio.create_task(stream_task())
+        hb = asyncio.create_task(heartbeat())
+
+        try:
+            while True:
+                item = await queue.get()
+                typ = item[0]
+                if typ == "token":
+                    yield history, gr.update(value=""), f"⏳ 思考中（{time.time()-t0:.0f}s）"
+                elif typ == "elapsed":
+                    yield history, gr.update(value=""), f"⏳ 思考中（{time.time()-t0:.0f}s）"
+                elif typ == "cancel":
+                    history[-1]["content"] = f"{full}\n\n⏹ 已停止" if full else "⏹ 已停止"
+                    yield history, gr.update(value=""), "⏹ 已停止"
+                    break
+                elif typ == "done":
+                    yield history, gr.update(value=""), f"✅ 回复完成（{time.time()-t0:.0f}s）"
+                    break
+                elif typ == "error":
+                    tb = item[1]
+                    history[-1]["content"] = f"❌ 对话出错:\n```\n{tb}\n```"
+                    yield history, gr.update(value=""), "❌ 出错"
+                    break
+        finally:
+            done = True
+            hb.cancel()
+            stream.cancel()
+
+        for hook in engine.hooks:
+            hook.on_ai_response(processed, full)
+
     formality_btn.click(
         fn=_run_formality_check,
         inputs=[formality_pdf],
@@ -2190,6 +2437,25 @@ with gr.Blocks(title="专利审查智能体") as app:
         show_progress="hidden",
     )
 
+    # ---- AI Chat (Tab 8) ----
+    chat_send_btn.click(
+        fn=_chat_respond,
+        inputs=[chat_input, chatbot, user_state, chat_model_selector],
+        outputs=[chatbot, chat_input, chat_status],
+        show_progress="hidden",
+    )
+    chat_stop_btn.click(fn=_chat_stop, inputs=[], outputs=[])
+    chat_clear_btn.click(
+        fn=lambda: ([], "", "等待输入..."),
+        outputs=[chatbot, chat_input, chat_status],
+    )
+    chat_input.submit(
+        fn=_chat_respond,
+        inputs=[chat_input, chatbot, user_state, chat_model_selector],
+        outputs=[chatbot, chat_input, chat_status],
+        show_progress="hidden",
+    )
+
     # ---- Auto-login (page load) ----
     app.load(
         fn=auto_login_fn,
@@ -2206,7 +2472,214 @@ with gr.Blocks(title="专利审查智能体") as app:
         fn=_check_resume, inputs=[user_state], outputs=resume_btn,
     ).then(
         fn=_refresh_quick_model, inputs=[user_state], outputs=quick_model,
+    ).then(
+        fn=_refresh_chat_model, inputs=[user_state], outputs=chat_model_selector,
     )
+
+    # ================================================================
+    # 预审案件管理事件
+    # ================================================================
+    case_repo = CaseRepo()
+
+    _SORT_MAP = {
+        "修改日期↓": ("updated_at", "DESC"),
+        "修改日期↑": ("updated_at", "ASC"),
+        "创建日期↓": ("created_at", "DESC"),
+        "创建日期↑": ("created_at", "ASC"),
+        "名称↑": ("case_name", "ASC"),
+        "名称↓": ("case_name", "DESC"),
+    }
+
+    def _refresh_case_list(sort_val):
+        sort_by, sort_dir = _SORT_MAP.get(sort_val, ("updated_at", "DESC"))
+        cases = case_repo.list_cases(sort_by, sort_dir)
+        ids = [c.id for c in cases]
+        rows = [[c.case_name, c.status, c.created_at, c.updated_at] for c in cases]
+        return ids, rows
+
+    _detail_empty = ("", "", "进行中", "", "", "", "", "")
+
+    def _clear_detail():
+        return _detail_empty + ("请选择一个文件进行预览", "")
+
+    def _fill_detail(case_id):
+        c = case_repo.get_case(case_id)
+        if not c:
+            return _clear_detail()
+        return (
+            c.id, c.case_name, c.status,
+            c.get_file("applicant_pdf").file_path if c.get_file("applicant_pdf") else "",
+            c.get_file("applicant_word").file_path if c.get_file("applicant_word") else "",
+            c.get_file("first_response").file_path if c.get_file("first_response") else "",
+            c.get_file("rebuttal_pdf").file_path if c.get_file("rebuttal_pdf") else "",
+            c.get_file("second_response").file_path if c.get_file("second_response") else "",
+            "请选择一个文件进行预览",
+            "",
+        )
+
+    _detail_outputs = [
+        selected_case_id, detail_case_name, detail_status,
+        pdf_path, word_path, fr_path, rebuttal_path, sr_path,
+        case_preview, case_msg,
+    ]
+
+    # 初始加载
+    app.load(
+        fn=lambda: _refresh_case_list("修改日期↓"),
+        outputs=[case_list_ids, case_list],
+    ).then(
+        fn=lambda: "",
+        outputs=[case_msg],
+    )
+
+    # 创建案件
+    def _create_case(name, sort_val):
+        ids, rows = _refresh_case_list(sort_val)
+        if not name.strip():
+            return "", ids, rows, "⚠️ 请输入案件名称"
+        c = case_repo.create_case(name.strip())
+        ids, rows = _refresh_case_list(sort_val)
+        return "", ids, rows, f"✅ 已创建「{c.case_name}」"
+
+    create_case_btn.click(
+        fn=_create_case,
+        inputs=[new_case_name_input, case_sort],
+        outputs=[new_case_name_input, case_list_ids, case_list, case_msg],
+    )
+
+    # 删除案件
+    def _delete_case(sort_val, sel_id):
+        ids, rows = _refresh_case_list(sort_val)
+        if not sel_id:
+            return ids, rows, *_detail_empty + ("请选择一个文件进行预览", "⚠️ 请先选择案件")
+        case_repo.delete_case(sel_id)
+        ids, rows = _refresh_case_list(sort_val)
+        return ids, rows, *_detail_empty + ("请选择一个文件进行预览", "✅ 已删除")
+
+    delete_case_btn.click(
+        fn=_delete_case,
+        inputs=[case_sort, selected_case_id],
+        outputs=[case_list_ids, case_list] + _detail_outputs,
+    )
+
+    # 刷新列表
+    def _do_refresh(sort_val):
+        ids, rows = _refresh_case_list(sort_val)
+        return ids, rows, ""
+
+    refresh_btn.click(
+        fn=_do_refresh,
+        inputs=[case_sort],
+        outputs=[case_list_ids, case_list, case_msg],
+    )
+
+    # 选择案件（点击 Dataframe 行）
+    def _select_case_data(evt: gr.SelectData, id_list):
+        if not evt.index or not id_list:
+            return _clear_detail()
+        row_idx = evt.index[0]
+        if row_idx >= len(id_list):
+            return _clear_detail()
+        return _fill_detail(id_list[row_idx])
+
+    case_list.select(
+        fn=_select_case_data,
+        inputs=[case_list_ids],
+        outputs=_detail_outputs,
+    )
+
+    # 保存修改
+    def _save_detail(case_id, name, status, sort_val):
+        ids, rows = _refresh_case_list(sort_val)
+        if not case_id:
+            return "⚠️ 请先选择案件", ids, rows
+        case_repo.update_case(case_id, name.strip(), status)
+        ids, rows = _refresh_case_list(sort_val)
+        return "✅ 已保存", ids, rows
+
+    save_detail_btn.click(
+        fn=_save_detail,
+        inputs=[selected_case_id, detail_case_name, detail_status, case_sort],
+        outputs=[case_msg, case_list_ids, case_list],
+    )
+
+    # 排序切换
+    case_sort.change(
+        fn=_do_refresh,
+        inputs=[case_sort],
+        outputs=[case_list_ids, case_list, case_msg],
+    )
+
+    # ---- 文件上传 / 预览 / 移除 ----
+    _UPLOAD_CFG = [
+        ("applicant_pdf", pdf_upload, pdf_prev_btn, pdf_del_btn, pdf_path),
+        ("applicant_word", word_upload, word_prev_btn, word_del_btn, word_path),
+        ("first_response", fr_upload, fr_prev_btn, fr_del_btn, fr_path),
+        ("rebuttal_pdf", rebuttal_upload, rebuttal_prev_btn, rebuttal_del_btn, rebuttal_path),
+        ("second_response", sr_upload, sr_prev_btn, sr_del_btn, sr_path),
+    ]
+
+    def _handle_upload(file_data, case_id, file_type):
+        if file_data is None or not case_id:
+            return *_clear_detail(), "⚠️ 请先选择案件"
+        if isinstance(file_data, dict):
+            orig_name = file_data.get("name", "file")
+            temp_path = file_data.get("path", "")
+        else:
+            orig_name = getattr(file_data, "name", "file")
+            temp_path = str(file_data)
+        if not temp_path or not os.path.isfile(temp_path):
+            return *_clear_detail(), "❌ 上传文件无效"
+        dest_dir = os.path.join("data", "case_files", case_id, file_type)
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, orig_name)
+        base, ext = os.path.splitext(orig_name)
+        counter = 1
+        while os.path.exists(dest):
+            dest = os.path.join(dest_dir, f"{base}_{counter}{ext}")
+            counter += 1
+        shutil.copy(temp_path, dest)
+        case_repo.set_file_path(case_id, file_type, dest)
+        return *_fill_detail(case_id), f"✅ 已上传: {orig_name}"
+
+    def _preview_file(case_id, file_type):
+        if not case_id:
+            return "⚠️ 请先选择案件"
+        c = case_repo.get_case(case_id)
+        if not c:
+            return "⚠️ 案件不存在"
+        f = c.get_file(file_type)
+        if not f or not f.file_path:
+            return "⚠️ 该文件尚未注册"
+        if f.is_word:
+            return preview_doc(f.file_path)
+        elif f.is_pdf:
+            return preview_pdf(f.file_path)
+        return "⚠️ 不支持的文件格式"
+
+    def _remove_file(case_id, file_type):
+        if not case_id:
+            return "⚠️ 请先选择案件"
+        if case_repo.remove_file(case_id, file_type):
+            return "✅ 已移除文件注册"
+        return "⚠️ 文件尚未注册"
+
+    for ft, up_btn, prev_btn, del_btn, _ in _UPLOAD_CFG:
+        up_btn.upload(
+            fn=lambda file, case_id, ft=ft: _handle_upload(file, case_id, ft),
+            inputs=[up_btn, selected_case_id],
+            outputs=_detail_outputs + [case_msg],
+        )
+        prev_btn.click(
+            fn=lambda case_id, ft=ft: _preview_file(case_id, ft),
+            inputs=[selected_case_id],
+            outputs=[case_preview],
+        )
+        del_btn.click(
+            fn=lambda case_id, ft=ft: _remove_file(case_id, ft),
+            inputs=[selected_case_id],
+            outputs=[case_msg],
+        )
 
 
 if __name__ == "__main__":

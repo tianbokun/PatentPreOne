@@ -1,7 +1,7 @@
 <div align="center">
   <h1>🧾 PatentPreOne</h1>
   <p><strong>LLM-Powered Patent Preliminary Examination (预审) Assistant</strong></p>
-  <p>按《专利审查指南(2023)》逐条筛查 · 自动出具结构化报告 · 全 Gradio Web UI</p>
+  <p>按《专利审查指南(2023)》逐条筛查 · 自动出具结构化报告 · Gradio Web UI + PyQt5 本地桌面端</p>
   <p>
     <img src="https://img.shields.io/badge/Python-3.10+-blue" alt="Python">
     <img src="https://img.shields.io/badge/Gradio-6.x-red" alt="Gradio">
@@ -88,6 +88,30 @@
 
 ## 🏗️ 系统架构 | Architecture
 
+### 双端架构
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                     业务逻辑层 src/                                │
+│  ┌─────────┐ ┌──────────┐ ┌──────────┐ ┌────────┐ ┌─────────────┐ │
+│  │ 解析器   │ │ 审查 Agent│ │ Pipeline│ │ RAG    │ │ 报告生成器   │ │
+│  │(parser/)│ │(agents/) │ │(pipeline/)│ │(rag/) │ │(reporter/)  │ │
+│  └─────────┘ └──────────┘ └──────────┘ └────────┘ └─────────────┘ │
+└─────────────────────────────────────────────────────────────────────┘
+                              │
+          ┌───────────────────┴──────────────────────┐
+          ▼                                          ▼
+┌─────────────────────┐              ┌──────────────────────────┐
+│   Web 端 (Gradio)   │              │  桌面端 (PyQt5)          │
+│                     │              │                          │
+│  app.py             │              │  qt/main.py              │
+│  9 个 Gradio Tab    │              │  9 个 PyQt5 Tab          │
+│  浏览器访问 :7860   │              │  本地窗口启动             │
+└─────────────────────┘              └──────────────────────────┘
+```
+
+### Web 端审查流程
+
 ```
 用户 (Gradio UI)
       │
@@ -139,12 +163,111 @@ python3 app.py
 
 浏览器访问 `http://localhost:7860`
 
-### 使用流程
+### 使用流程（Web 端）
 
 1. **🔌 API 管理** → 添加你的 LLM 配置（名称、接口地址、API Key、模型名）
 2. **📄 专利审查** → 上传专利申请文件（PDF/DOCX/TXT），可选上传对比文件并标记用途
 3. **▶️ 开始审查** → 系统执行 6 项审查，实时显示 LLM 推理进度
 4. **📊 查看报告** → 查看 / 下载 HTML 或 Markdown 格式报告
+
+---
+
+### 📺 本地桌面端（PyQt5）
+
+除 Web 端外，项目还提供基于 **PyQt5** 的本地桌面应用，无需浏览器即可运行，支持离线操作和本地文件管理。
+
+#### 环境要求
+
+- Python 3.10+
+- PyQt5
+- conda 环境 `swift`（推荐）
+
+#### 安装
+
+```bash
+# 使用 conda 环境（推荐）
+conda activate swift
+pip install PyQt5 mammoth PyMuPDF
+
+# 或手动指定路径
+export PATH=/home/user/miniconda3/envs/swift/bin:$PATH
+```
+
+#### 运行
+
+```bash
+cd PatentPreOne
+python3 qt/main.py
+```
+
+支持无图形界面环境（CI/远程服务器）的 offscreen 模式：
+
+```bash
+cd PatentPreOne && QT_QPA_PLATFORM=offscreen python3 qt/main.py
+```
+
+#### 桌面端功能（9 个标签页）
+
+| # | 标签页 | 功能 |
+|---|--------|------|
+| 1 | 📋 预审案件管理 | 案件 CRUD、文件附加（选择/打开/预览/清除）、Word/PDF 预览 |
+| 2 | 🔌 API 管理 | LLM 配置增删改查、连接测试、故障诊断、本地 API 启停 |
+| 3 | 📁 申请管理 | 创建申请记录、6 类文件槽位、文件对话框选择 |
+| 4 | 📄 专利审查 | 加载专利文件、管理对比文件、分步检查、异步 Pipeline 执行 |
+| 5 | 📊 审查报告 | 历史任务查询、报告 HTML 查看 |
+| 6 | 📖 使用帮助 | 静态帮助文档 |
+| 7 | ⚡ 快速比对 | 新颖性/创造性权利要求快速比对（无需完整文件） |
+| 8 | 🔍 形式检查+校对 | PDF 形式缺陷检查 + 三层文本质量校对 + 置信度阈值滑块 |
+| 9 | 💬 AI 对话 | 流式聊天、模型选择、对话历史 |
+
+#### 架构说明
+
+桌面端与 Web 端共用 `src/` 业务逻辑层（解析器、审查 Agent、LLM 客户端、报告生成器等），UI 层独立。
+
+```
+qt/
+├── main.py              # 入口
+├── main_window.py       # 主窗口（QTabWidget + 9 个标签页）
+├── tabs/                # 各标签页实现
+│   ├── case_manager.py  #   案件管理（自定义 QDialog 支持中文输入法）
+│   ├── api_manage.py    #   API 配置管理
+│   ├── application.py   #   申请管理
+│   ├── patent_exam.py   #   专利审查
+│   ├── report.py        #   审查报告
+│   ├── help.py          #   使用帮助
+│   ├── quick_compare.py #   快速比对
+│   ├── formality.py     #   形式检查 + 校对
+│   └── chat.py          #   AI 对话
+├── widgets/             # 可复用组件
+│   ├── preview_panel.py #   文件预览面板（PDF/Word）
+│   └── file_row.py      #   文件行组件（选择/打开/预览/清除）
+├── workers/             # QThread 工作线程
+│   ├── base_worker.py   #   通用异步/同步/流式 Worker
+│   ├── exam_worker.py   #   专利审查 Pipeline Worker
+│   └── chat_worker.py   #   AI 对话流式 Worker
+└── dialogs/             # 自定义对话框（预留）
+```
+
+#### 输入法支持
+
+桌面端已预设 Linux 中文输入法（fcitx/ibus）的自动检测与加载。如遇到无法切换中文输入法，可手动设置：
+
+```bash
+export QT_IM_MODULE=fcitx
+python3 qt/main.py
+```
+
+---
+
+### 💾 文件管理
+
+桌面端提供完整的预审案件文件管理功能：
+
+- **案件 CRUD**：创建/编辑/删除案件记录，数据持久化至 `data/cases.db`
+- **文件槽位**：每个案件可关联多个文件类型（申请 PDF、申请 Word、答复 OA 等），通过 `QFileDialog` 选择本地路径（不复制文件）
+- **文件预览**：Word 文件通过 mammoth 转为 HTML 预览，PDF 通过 PyMuPDF 渲染为图片预览
+- **直接打开**：通过 `QDesktopServices.openUrl` 调用系统默认编辑器打开文件
+- **路径管理**：仅存储文件原始路径，不产生冗余副本
 
 ---
 
@@ -185,10 +308,18 @@ PatentPreOne/
 │       ├── manager.py           #   SQLite + 文件系统（任务 CRUD）
 │       ├── user_manager.py      #   用户管理
 │       └── app_manager.py       #   应用/组织管理
+├── qt/                          # PyQt5 桌面端（9 个标签页）
+│   ├── main.py                  #   入口（IME 自动检测）
+│   ├── main_window.py           #   主窗口
+│   ├── tabs/                    #   标签页实现
+│   ├── widgets/                 #   可复用组件（预览面板、文件行）
+│   └── workers/                 #   QThread 工作线程
 ├── config/
 │   └── prompts/                 # 6 个 Agent + 权利要求解析的系统提示词
 ├── data/                        # 运行时数据（自动创建）
 │   └── tasks/                   #   审查任务数据库 & HTML 报告
+├── tests/
+│   └── test_qt_imports.py       #   Qt 模块导入烟雾测试
 └── manual_test_cases/           # 手动测试用例
 ```
 
@@ -199,6 +330,7 @@ PatentPreOne/
 | 组件 | 选型 |
 |------|------|
 | Web UI | [Gradio](https://gradio.app/) 6.x |
+| 桌面端 | [PyQt5](https://pypi.org/project/PyQt5/) 5.15 |
 | LLM SDK | [OpenAI Python SDK](https://github.com/openai/openai-python)（兼容任意 API） |
 | 向量模型 | [BGE-M3](https://github.com/FlagOpen/FlagEmbedding) (sentence-transformers) |
 | 文档解析 | pdfplumber, python-docx |

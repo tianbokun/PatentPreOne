@@ -1,6 +1,7 @@
 from typing import Callable, Optional
 
 from src.agents.novelty import NoveltyAgent
+from src.pipeline.state import ExamResult
 from src.agents.inventive_step import InventiveStepAgent
 from src.parser.patent_parser import PatentDocument, ReferenceDocument
 from src.parser.claim_splitter import split_claims
@@ -336,3 +337,33 @@ class QuickInventiveStepAgent(InventiveStepAgent):
             article=self.article,
             examination_scope=self.examination_scope,
         )
+
+
+def _format_quick_result(label: str, result: ExamResult) -> str:
+    if not result or not result.status:
+        return f"### {label}\n未执行\n"
+    lines = [f"### {label}", f"**状态**: {result.status}"]
+    if result.confidence:
+        lines.append(f"**置信度**: {result.confidence:.2f}")
+    if result.article:
+        lines.append(f"**法条**: {result.article}")
+    if result.reason:
+        lines.append(f"**理由**:\n{result.reason}")
+    if result.suggestions:
+        suggestions = "\n".join(f"- {s}" for s in result.suggestions)
+        lines.append(f"**建议**:\n{suggestions}")
+    if result.per_claim_results:
+        lines.append("\n---\n## 逐权利要求分析\n")
+        for ck, cr in result.per_claim_results.items():
+            status_icon = {"合规": "✅", "违规": "❌", "存疑": "⚠️", "跳过": "⏭️"}.get(cr.status, "❓")
+            lines.append(f"### {status_icon} {ck}")
+            lines.append(f"**结论**: {cr.status} (置信度 {cr.confidence:.2f})")
+            if cr.reason:
+                lines.append(f"\n{cr.reason}")
+            if cr.suggestions:
+                sug_text = "\n".join(f"- {s}" for s in cr.suggestions)
+                lines.append(f"\n**建议**:\n{sug_text}")
+            lines.append("")
+    if result.elapsed_seconds:
+        lines.append(f"\n⏱ 耗时: {result.elapsed_seconds:.1f}s")
+    return "\n\n".join(lines)
