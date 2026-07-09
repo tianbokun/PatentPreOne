@@ -28,7 +28,9 @@ class CaseRepo:
                     case_name TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT '进行中',
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    pinned_at TEXT NOT NULL DEFAULT ''
                 )
             """)
             conn.execute("""
@@ -45,6 +47,15 @@ class CaseRepo:
             """)
             # Ensure foreign keys work
             conn.execute("PRAGMA foreign_keys = ON")
+            self._migrate(conn)
+
+    def _migrate(self, conn):
+        cursor = conn.execute("PRAGMA table_info(cases)")
+        cols = {row[1] for row in cursor.fetchall()}
+        if "is_pinned" not in cols:
+            conn.execute("ALTER TABLE cases ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
+        if "pinned_at" not in cols:
+            conn.execute("ALTER TABLE cases ADD COLUMN pinned_at TEXT NOT NULL DEFAULT ''")
 
     # ---- Cases ----
 
@@ -53,8 +64,8 @@ class CaseRepo:
         c = Case(id=Case.new_id(), case_name=case_name, created_at=now, updated_at=now)
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
-                "INSERT INTO cases (id, case_name, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (c.id, c.case_name, c.status, c.created_at, c.updated_at),
+                "INSERT INTO cases (id, case_name, status, created_at, updated_at, is_pinned, pinned_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (c.id, c.case_name, c.status, c.created_at, c.updated_at, False, ""),
             )
         return c
 
@@ -62,7 +73,7 @@ class CaseRepo:
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
-                "SELECT id, case_name, status, created_at, updated_at FROM cases WHERE id = ?",
+                "SELECT id, case_name, status, created_at, updated_at, is_pinned, pinned_at FROM cases WHERE id = ?",
                 (case_id,),
             ).fetchone()
             if not row:
@@ -79,7 +90,7 @@ class CaseRepo:
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                f"SELECT id, case_name, status, created_at, updated_at FROM cases ORDER BY {sort_by} {dir_sql}"
+                f"SELECT id, case_name, status, created_at, updated_at, is_pinned, pinned_at FROM cases ORDER BY is_pinned DESC, {sort_by} {dir_sql}"
             ).fetchall()
             cases = []
             for row in rows:
@@ -102,6 +113,16 @@ class CaseRepo:
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 f"UPDATE cases SET {', '.join(updates)} WHERE id = ?", params,
+            )
+            return conn.total_changes > 0
+
+    def set_pinned(self, case_id: str, pinned: bool) -> bool:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        pinned_at = now if pinned else ""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE cases SET is_pinned = ?, pinned_at = ?, updated_at = ? WHERE id = ?",
+                (1 if pinned else 0, pinned_at, now, case_id),
             )
             return conn.total_changes > 0
 

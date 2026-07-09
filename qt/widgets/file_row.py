@@ -16,10 +16,11 @@ class FileRow(QWidget):
 
     _EXT_FILTERS = {
         "applicant_pdf": "PDF 文件 (*.pdf)",
-        "applicant_word": "Word 文件 (*.doc *.docx)",
-        "first_response": "Word 文件 (*.docx)",
+        "applicant_word": "可编辑文档 (*.doc *.docx *.wps *.txt *.pdf)",
+        "first_response": "可编辑文档 (*.doc *.docx *.wps *.txt *.pdf)",
         "rebuttal_pdf": "PDF 文件 (*.pdf)",
-        "second_response": "Word 文件 (*.docx)",
+        "second_response": "可编辑文档 (*.doc *.docx *.wps *.txt *.pdf)",
+        "revised_application_pdf": "可编辑文档 (*.doc *.docx *.wps *.txt *.pdf)",
     }
 
     def __init__(self, file_type: str, label: str, required: bool = False, parent=None):

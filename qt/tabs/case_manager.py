@@ -3,7 +3,7 @@ from __future__ import annotations
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QTableView,
     QPushButton, QLineEdit, QComboBox, QFormLayout, QLabel,
-    QHeaderView, QMessageBox, QAbstractItemView,
+    QHeaderView, QMessageBox, QAbstractItemView, QStyle,
     QDialog,
 )
 from PyQt5.QtCore import Qt, QAbstractTableModel, QModelIndex, QSortFilterProxyModel
@@ -15,6 +15,9 @@ from qt.widgets.preview_panel import PreviewPanel
 from qt.widgets.file_row import FileRow
 
 
+PinRole = Qt.UserRole + 1
+
+
 class CaseTableModel(QAbstractTableModel):
     COLUMNS = ["案件名称", "状态", "创建时间", "更新时间"]
     COL_KEYS = ["case_name", "status", "created_at", "updated_at"]
@@ -22,6 +25,12 @@ class CaseTableModel(QAbstractTableModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.cases = []
+
+    def _display_name(self, case):
+        name = case.case_name or ""
+        if case.is_pinned:
+            name = "📌 " + name
+        return name
 
     def rowCount(self, parent=QModelIndex()):
         return len(self.cases)
@@ -33,11 +42,16 @@ class CaseTableModel(QAbstractTableModel):
         if not index.isValid() or index.row() >= len(self.cases):
             return None
         case = self.cases[index.row()]
-        key = self.COL_KEYS[index.column()]
+        col = index.column()
+        key = self.COL_KEYS[col]
         if role == Qt.DisplayRole:
+            if col == 0:
+                return self._display_name(case)
             return getattr(case, key, "")
         if role == Qt.UserRole:
             return case.id
+        if role == PinRole:
+            return case.is_pinned
         return None
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
@@ -61,6 +75,25 @@ class CaseTableModel(QAbstractTableModel):
         if 0 <= row < len(self.cases):
             return self.cases[row]
         return None
+
+
+class PinAwareSortProxy(QSortFilterProxyModel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._sort_order = Qt.AscendingOrder
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        self._sort_order = order
+        super().sort(column, order)
+
+    def lessThan(self, left, right):
+        left_pinned = left.data(PinRole)
+        right_pinned = right.data(PinRole)
+        if left_pinned != right_pinned:
+            if self._sort_order == Qt.AscendingOrder:
+                return left_pinned and not right_pinned
+            return right_pinned and not left_pinned
+        return super().lessThan(left, right)
 
 
 class NewCaseDialog(QDialog):
@@ -115,11 +148,18 @@ class CaseManagerTab(QWidget):
     def _build_toolbar(self, parent_layout):
         bar = QHBoxLayout()
         bar.addStretch()
-        self.new_btn = QPushButton("＋ 新建案件")
-        self.refresh_btn = QPushButton("⟳ 刷新")
-        self.delete_btn = QPushButton("🗑 删除案件")
+        self.new_btn = QPushButton("新建案件")
+        self.pin_btn = QPushButton("置顶")
+        self.pin_btn.setEnabled(False)
+        self.refresh_btn = QPushButton("刷新")
+        refresh_icon = self.style().standardIcon(QStyle.SP_BrowserReload)
+        self.refresh_btn.setIcon(refresh_icon)
+        self.delete_btn = QPushButton("删除案件")
+        delete_icon = self.style().standardIcon(QStyle.SP_TrashIcon)
+        self.delete_btn.setIcon(delete_icon)
         self.delete_btn.setEnabled(False)
         bar.addWidget(self.new_btn)
+        bar.addWidget(self.pin_btn)
         bar.addWidget(self.delete_btn)
         bar.addWidget(self.refresh_btn)
         parent_layout.addLayout(bar)
@@ -135,7 +175,7 @@ class CaseManagerTab(QWidget):
         table_layout.setContentsMargins(0, 0, 0, 0)
 
         self.case_model = CaseTableModel()
-        self.sort_proxy = QSortFilterProxyModel()
+        self.sort_proxy = PinAwareSortProxy()
         self.sort_proxy.setSourceModel(self.case_model)
         self.sort_proxy.setSortRole(Qt.DisplayRole)
 
@@ -206,6 +246,7 @@ class CaseManagerTab(QWidget):
 
     def _connect_signals(self):
         self.new_btn.clicked.connect(self._new_case)
+        self.pin_btn.clicked.connect(self._toggle_pin)
         self.refresh_btn.clicked.connect(self._refresh)
         self.delete_btn.clicked.connect(self._delete_case)
         self.save_btn.clicked.connect(self._save_case)
@@ -261,6 +302,16 @@ class CaseManagerTab(QWidget):
         )
         self._refresh()
 
+    def _toggle_pin(self):
+        if not self.current_case_id:
+            return
+        case = self.repo.get_case(self.current_case_id)
+        if not case:
+            return
+        new_pinned = not case.is_pinned
+        self.repo.set_pinned(self.current_case_id, new_pinned)
+        self._refresh()
+
     def _on_selection_changed(self, selected, _deselected):
         if self._updating_form:
             return
@@ -296,6 +347,8 @@ class CaseManagerTab(QWidget):
             self.status_combo.setCurrentIndex(idx)
         self.save_btn.setEnabled(True)
         self.delete_btn.setEnabled(True)
+        self.pin_btn.setEnabled(True)
+        self.pin_btn.setText("取消置顶" if case.is_pinned else "置顶")
         for ft, row in self.file_rows.items():
             cf = case.get_file(ft)
             row.set_path(cf.file_path if cf else "")
@@ -309,6 +362,8 @@ class CaseManagerTab(QWidget):
         self.status_combo.setCurrentIndex(0)
         self.save_btn.setEnabled(False)
         self.delete_btn.setEnabled(False)
+        self.pin_btn.setEnabled(False)
+        self.pin_btn.setText("置顶")
         for row in self.file_rows.values():
             row.set_path("")
         self._updating_form = False

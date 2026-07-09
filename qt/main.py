@@ -20,12 +20,28 @@ def _setup_ime():
 _setup_ime()
 
 from PyQt5.QtWidgets import QApplication
+from PyQt5.QtGui import QFontDatabase
 from qt.main_window import MainWindow
+
+
+def _load_emoji_font():
+    paths = [
+        os.path.expanduser("~/.fonts/NotoColorEmoji.ttf"),
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    ]
+    for p in paths:
+        if os.path.exists(p):
+            fid = QFontDatabase.addApplicationFont(p)
+            if fid >= 0:
+                families = QFontDatabase.applicationFontFamilies(fid)
+                return families
+    return []
 
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("IP预审智能系统")
+    _load_emoji_font()
     w = MainWindow()
     w.show()
     sys.exit(app.exec_())

@@ -10,6 +10,7 @@ FILE_TYPES = {
     "applicant_word": "申请人形式检查 Word",
     "first_response": "预审员第一次答复 Word",
     "rebuttal_pdf": "申请人对于答复的反驳 PDF",
+    "revised_application_pdf": "申请人对于答复的修改申请文件 PDF",
     "second_response": "预审员二次答复 Word",
 }
 
@@ -17,10 +18,11 @@ REQUIRED_TYPES = {"applicant_pdf", "applicant_word"}
 
 SUPPORTED_EXTENSIONS = {
     "applicant_pdf": ".pdf",
-    "applicant_word": (".doc", ".docx"),
-    "first_response": ".docx",
+    "applicant_word": (".doc", ".docx", ".wps", ".txt", ".pdf"),
+    "first_response": (".doc", ".docx", ".wps", ".txt", ".pdf"),
     "rebuttal_pdf": ".pdf",
-    "second_response": ".docx",
+    "revised_application_pdf": (".doc", ".docx", ".wps", ".txt", ".pdf"),
+    "second_response": (".doc", ".docx", ".wps", ".txt", ".pdf"),
 }
 
 
@@ -54,6 +56,8 @@ class Case:
     status: str = "进行中"
     created_at: str = ""
     updated_at: str = ""
+    is_pinned: bool = False
+    pinned_at: str = ""
     files: dict[str, CaseFile] = field(default_factory=dict)
 
     @staticmethod
