@@ -180,6 +180,7 @@ class CaseManagerTab(QWidget):
 
         form = QFormLayout()
         self.name_edit = QLineEdit()
+        self.name_edit.setAttribute(Qt.WA_InputMethodEnabled, True)
         self.name_edit.setPlaceholderText("输入案件名称")
         self.status_combo = QComboBox()
         self.status_combo.addItems(["进行中", "已完成", "已驳回", "已授权"])

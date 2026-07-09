@@ -75,6 +75,7 @@ class ChatTab(QWidget):
         # Input area
         input_layout = QHBoxLayout()
         self.input_edit = QTextEdit()
+        self.input_edit.setAttribute(Qt.WA_InputMethodEnabled, True)
         self.input_edit.setPlaceholderText("输入你的问题...")
         self.input_edit.setMaximumHeight(80)
         self.input_edit.setAcceptRichText(False)

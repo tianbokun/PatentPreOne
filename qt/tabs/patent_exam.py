@@ -67,6 +67,7 @@ class PatentExamTab(QWidget):
         layout.addWidget(QLabel("从申请库选择："))
         row1 = QHBoxLayout()
         self.filter_input = QLineEdit()
+        self.filter_input.setAttribute(Qt.WA_InputMethodEnabled, True)
         self.filter_input.setPlaceholderText("筛选申请（输入专利名或申请人）")
         self.filter_btn = QPushButton("筛选")
         row1.addWidget(self.filter_input, 1)

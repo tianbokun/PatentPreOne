@@ -104,6 +104,7 @@ class ApiManageTab(QWidget):
 
         layout.addWidget(QLabel("名称:"), 0, 0)
         self.add_name = QLineEdit()
+        self.add_name.setAttribute(Qt.WA_InputMethodEnabled, True)
         self.add_name.setPlaceholderText("例如: DeepSeek 主用")
         layout.addWidget(self.add_name, 0, 1)
 
@@ -248,6 +249,7 @@ class ApiManageTab(QWidget):
         g = QGroupBox("删除配置")
         layout = QHBoxLayout(g)
         self.delete_name = QLineEdit()
+        self.delete_name.setAttribute(Qt.WA_InputMethodEnabled, True)
         self.delete_name.setPlaceholderText("输入要删除的配置名称")
         self.delete_btn = QPushButton("🗑️ 删除")
         layout.addWidget(self.delete_name, 1)
