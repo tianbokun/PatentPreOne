@@ -12,6 +12,7 @@ class ClaimNumberingRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "claims")
         claims_text = patent.get("claims")
         if not claims_text:
             return self.passed("未提取到权利要求书")
@@ -37,6 +38,8 @@ class ClaimNumberingRule(FormalityRule):
                 detail="；".join(issues[:5]),
                 suggestion="调整权利要求编号，确保从1开始连续编号且无重复",
                 location="权利要求书",
+                page=_page,
+                matched_text=f"权利要求{nums[0]}" if nums else "",
             )
         return self.passed("权利要求编号正确")
 
@@ -47,6 +50,7 @@ class MultipleClaimsInOneRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "claims")
         claims_text = patent.get("claims")
         if not claims_text:
             return self.passed("未提取到权利要求书")
@@ -57,11 +61,17 @@ class MultipleClaimsInOneRule(FormalityRule):
             sub_numbers = re.findall(r'(?:^|\s)(\d+)\s*[.、．](?:\s*如权利要求|\s*根据)', claim_body)
             if sub_numbers:
                 issues.append(f"权利要求{claim_num}中包含多个子项（引用权利要求{', '.join(sub_numbers)}），疑似多项内容合并为一项")
+        first_claim_num = ""
+        m = re.search(r'权利要求(\d+)', issues[0]) if issues else None
+        if m:
+            first_claim_num = f"权利要求{m.group(1)}"
         if issues:
             return self.failed(
                 detail="；".join(issues),
                 suggestion="将一项权利要求拆分为多项，每项只包含一个技术方案",
                 location="权利要求书",
+                page=_page,
+                matched_text=first_claim_num,
             )
         return self.passed("各权利要求内容独立")
 
@@ -72,6 +82,7 @@ class ClaimForeignTextRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "claims")
         claims_text = patent.get("claims")
         if not claims_text:
             return self.passed("未提取到权利要求书")
@@ -81,6 +92,8 @@ class ClaimForeignTextRule(FormalityRule):
                 detail=f"权利要求书中发现外文内容：{', '.join(foreign_blocks[:5])}",
                 suggestion="将外文内容替换为中文译文",
                 location="权利要求书",
+                page=_page,
+                matched_text=foreign_blocks[0],
             )
         return self.passed("权利要求书未发现外文")
 
@@ -91,6 +104,7 @@ class ClaimGarbledTextRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "claims")
         claims_text = patent.get("claims")
         if not claims_text:
             return self.passed("未提取到权利要求书")
@@ -100,6 +114,8 @@ class ClaimGarbledTextRule(FormalityRule):
                 detail="发现乱码字符：" + "、".join(garbled[:5]),
                 suggestion="检查并修正乱码字符，确保文本可正常显示",
                 location="权利要求书",
+                page=_page,
+                matched_text=claims_text[:20] if claims_text else "",
             )
         return self.passed("权利要求书无乱码")
 

@@ -11,6 +11,7 @@ class InventorNameForeignRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "request_form")
         foreign_names = []
         for inv in request.inventors:
             name = inv.get("name", "")
@@ -21,6 +22,8 @@ class InventorNameForeignRule(FormalityRule):
                 detail=f"以下发明人姓名包含外文字符：{'；'.join(foreign_names)}",
                 suggestion="发明人姓名应为中文，外文姓名须翻译为中文",
                 location="发明专利请求书 - 发明人栏",
+                page=_page,
+                matched_text=foreign_names[0],
             )
         return self.passed("发明人姓名均为中文")
 
@@ -31,19 +34,22 @@ class InventorNameDuplicateRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "request_form")
         names = [inv.get("name", "") for inv in request.inventors if inv.get("name")]
         seen = {}
-        duplicates = []
+        dup_name = ""
         for i, name in enumerate(names):
             if name in seen:
-                duplicates.append(f"第{seen[name]+1}位和第{i+1}位均为「{name}」")
-            else:
-                seen[name] = i
-        if duplicates:
+                dup_name = name
+                break
+            seen[name] = i
+        if dup_name:
             return self.failed(
-                detail="发现重复的发明人姓名：" + "；".join(duplicates),
+                detail=f"发明人「{dup_name}」重复出现",
                 suggestion="删除重复的发明人",
                 location="发明专利请求书 - 发明人栏",
+                page=_page,
+                matched_text=dup_name,
             )
         return self.passed("发明人姓名无重复")
 
@@ -54,6 +60,7 @@ class FirstInventorIdMissingRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "request_form")
         if request.inventors:
             first = request.inventors[0]
             id_no = first.get("id_number", "")
@@ -62,6 +69,8 @@ class FirstInventorIdMissingRule(FormalityRule):
                     detail=f"第一发明人「{first.get('name', '')}」未填写身份证件号码",
                     suggestion="补充第一发明人的身份证件号码",
                     location="发明专利请求书 - 第一发明人身份证件号码栏",
+                    page=_page,
+                    matched_text=first.get('name', ''),
                 )
         return self.passed("第一发明人身份证件号码已填写")
 
@@ -72,11 +81,14 @@ class ContactWithAgentRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "request_form")
         if request.has_agent and request.contact_person:
             return self.failed(
                 detail=f"该申请已委托代理机构「{request.agent_name}」，但仍填写了联系人「{request.contact_person}」",
                 suggestion="已委托代理机构的，无须同时填写联系人，应删除联系人信息",
                 location="发明专利请求书 - 联系人栏",
+                page=_page,
+                matched_text=request.contact_person,
             )
         return self.passed("联系人填写合规（未委托代理机构或无联系人）")
 
@@ -89,12 +101,14 @@ class AddressNotDetailedRule(FormalityRule):
     ADDR_KEYWORDS = ["省", "市", "区", "县", "镇", "路", "街", "号", "大道", "大厦", "层", "室", "幢", "栋", "产业园", "工业园", "科技园"]
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "request_form")
         addr = request.applicant.address
         if not addr:
             return self.failed(
                 detail="申请人地址为空",
                 suggestion="填写详细的申请人地址",
                 location="发明专利请求书 - 申请人地址栏",
+                page=_page,
             )
         keyword_count = sum(1 for k in self.ADDR_KEYWORDS if k in addr)
         if len(addr) < 8 or keyword_count < 2:
@@ -102,6 +116,8 @@ class AddressNotDetailedRule(FormalityRule):
                 detail=f"申请人地址「{addr}」不够详细（长度{len(addr)}字，含{keyword_count}个地址关键词）",
                 suggestion="地址应包含省、市、区（县）、街道（路）、门牌号等详细信息",
                 location="发明专利请求书 - 申请人地址栏",
+                page=_page,
+                matched_text=addr,
             )
         return self.passed("申请人地址详细")
 
@@ -131,6 +147,7 @@ class ZipCodeMismatchRule(FormalityRule):
     }
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "request_form")
         zip_code = request.applicant.zip_code
         addr = request.applicant.address
         if not zip_code or not addr:
@@ -149,6 +166,8 @@ class ZipCodeMismatchRule(FormalityRule):
                     detail=f"邮编「{zip_code}」对应地区为「{matched_province}」，但申请人地址「{addr}」不包含该地区信息",
                     suggestion="检查邮编是否填写错误，确保邮编与地址所在省份一致",
                     location="发明专利请求书 - 申请人邮编栏",
+                    page=_page,
+                    matched_text=zip_code,
                 )
         return self.passed("邮编与地址对应")
 
@@ -159,6 +178,7 @@ class CreditCodeFormatRule(FormalityRule):
     severity = "warning"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "request_form")
         code = request.applicant.credit_code
         if not code:
             return self.passed("统一社会信用代码为空（个人申请人可能无需填写）")
@@ -168,6 +188,8 @@ class CreditCodeFormatRule(FormalityRule):
                 detail=f"统一社会信用代码「{code}」格式异常（应为18位数字或大写字母）",
                 suggestion="核对统一社会信用代码是否正确",
                 location="发明专利请求书 - 申请人统一社会信用代码栏",
+                page=_page,
+                matched_text=code,
             )
         return self.passed("统一社会信用代码格式正确")
 
@@ -178,6 +200,7 @@ class InventorIdFormatRule(FormalityRule):
     severity = "warning"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "request_form")
         issues = []
         for inv in request.inventors:
             name = inv.get("name", "")
@@ -188,7 +211,7 @@ class InventorIdFormatRule(FormalityRule):
             if not re.match(r'^\d{17}[\dXx]$', clean):
                 issues.append(f"发明人「{name}」身份证号「{id_no}」格式异常")
         if issues:
-            return self.failed(detail="；".join(issues), suggestion="核对发明人身份证件号码", location="发明专利请求书")
+            return self.failed(detail="；".join(issues), suggestion="核对发明人身份证件号码", location="发明专利请求书", page=_page, matched_text=issues[0].split("「")[1].split("」")[0] if "「" in issues[0] else "")
         return self.passed("发明人身份证件号码格式正确")
 
 
@@ -198,11 +221,14 @@ class NoveltyGracePeriodCheckRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "request_form")
         if request.novelty_grace_period:
             return self.failed(
                 detail="请求书中勾选了「不丧失新颖性宽限期」声明，但多数情况属于误勾选",
                 suggestion="确认是否确实需要声明不丧失新颖性宽限期；如无需声明，应取消勾选",
                 location="发明专利请求书 - 不丧失新颖性宽限期声明栏",
+                page=_page,
+                matched_text="不丧失新颖性宽限期",
             )
         return self.passed("未勾选不丧失新颖性宽限期声明")
 

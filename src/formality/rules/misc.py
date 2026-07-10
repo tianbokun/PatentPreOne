@@ -25,25 +25,33 @@ class NonTechnicalLanguageRule(FormalityRule):
     }
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         desc = patent.get("description") or ""
         claims = patent.get("claims") or ""
         combined = desc + "\n" + claims
         issues = []
+        matched = ""
 
         for word in self.SENSITIVE_WORDS:
             count = len(re.findall(re.escape(word), combined))
             if count > 0:
                 issues.append(f"出现非技术用语「{word}」{count}次")
+                if not matched:
+                    matched = word
 
         for wrong, correct in self.GEOGRAPHICAL_TERMS.items():
             if wrong in combined:
                 issues.append(f"出现不规范地理名称「{wrong}」，应为「{correct}」")
+                if not matched:
+                    matched = wrong
 
         if issues:
             return self.failed(
                 detail="；".join(issues[:8]),
                 suggestion="删除非技术性描述，使用客观、中性的技术语言；更正地理名称",
                 location="说明书 / 权利要求书",
+                page=_page,
+                matched_text=matched,
             )
         return self.passed("未发现非技术用语")
 
@@ -54,6 +62,7 @@ class ForeignTextInApplicationRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         combined = ""
         for sec_id in ("description", "claims", "abstract"):
             text = patent.get(sec_id)
@@ -75,6 +84,8 @@ class ForeignTextInApplicationRule(FormalityRule):
                 detail="发现以下外文内容：\n" + "\n".join(foreign_blocks[:5]),
                 suggestion="将外文内容替换为中文译文",
                 location="说明书 / 权利要求书",
+                page=_page,
+                matched_text=foreign_blocks[0],
             )
         return self.passed("未发现大段外文")
 
@@ -85,6 +96,7 @@ class GarbledTextRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         combined = ""
         for sec_id in ("description", "claims", "abstract"):
             text = patent.get(sec_id)
@@ -116,11 +128,18 @@ class GarbledTextRule(FormalityRule):
         if illegal_seq:
             issues.append(f"发现{len(illegal_seq)}个控制字符")
 
+        first_garbled = ""
+        for c in combined:
+            if c in ('\ufffd', '□', '▯', '�'):
+                first_garbled = c
+                break
         if issues:
             return self.failed(
                 detail="；".join(issues),
                 suggestion="检查并修复乱码，删除或替换异常字符",
                 location="说明书 / 权利要求书",
+                page=_page,
+                matched_text=first_garbled,
             )
         return self.passed("文档编码正常")
 
@@ -138,6 +157,7 @@ class ViolatesArticle5Rule(FormalityRule):
     ]
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         combined = ""
         for sec_id in ("description", "claims", "abstract"):
             text = patent.get(sec_id)
@@ -154,6 +174,8 @@ class ViolatesArticle5Rule(FormalityRule):
                 detail=f"申请文件涉及可能违法内容：{', '.join(found)}",
                 suggestion="删除或修改相关描述，确保不违反专利法第五条",
                 location="说明书",
+                page=_page,
+                matched_text=found[0],
             )
         return self.passed("未发现明显违法内容")
 
@@ -164,6 +186,7 @@ class AbstractDrawingNotFromDrawingsRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "request_form")
         fig_ref = request.abstract_drawing_fig
         if not fig_ref:
             return self.passed("未指定摘要附图，跳过检查")
@@ -175,6 +198,8 @@ class AbstractDrawingNotFromDrawingsRule(FormalityRule):
                 detail=f"请求书中指定摘要附图为「{fig_ref}」，但说明书附图中不存在该图（现有附图：{', '.join(existing[:10])}）",
                 suggestion="修改摘要附图指定，选择说明书附图中存在的图号",
                 location="发明专利请求书 - 摘要附图指定栏",
+                page=_page,
+                matched_text=fig_ref,
             )
         return self.passed("摘要附图是说明书附图中的一幅")
 
@@ -185,12 +210,14 @@ class AbstractDrawingIsPriorArtRule(FormalityRule):
     severity = "warning"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         desc = patent.get("description") or ""
         if re.search(r'(摘要)?附图[是为表示].*?(现有技术|背景技术)', desc):
             return self.failed(
                 detail="摘要附图可能是现有技术图",
                 suggestion="摘要附图应选自说明书附图，选用代表本发明的图，而非背景技术图",
                 location="摘要附图",
+                page=_page,
             )
         return self.passed("未发现摘要附图是现有技术")
 
@@ -201,6 +228,7 @@ class FormulaOrTableDisplayIssueRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         combined = ""
         for sec_id in ("description", "claims"):
             text = patent.get(sec_id)
@@ -219,6 +247,7 @@ class FormulaOrTableDisplayIssueRule(FormalityRule):
                 detail="；".join(issues[:5]),
                 suggestion="检查公式、表格、附图的显示完整性，调整格式确保清晰可读",
                 location="说明书 / 权利要求书",
+                page=_page,
             )
         return self.passed("未发现明显显示问题")
 
@@ -251,6 +280,7 @@ class IdeologicalExpressionIssueRule(FormalityRule):
     }
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         combined = ""
         for sec_id in ("description", "claims", "abstract"):
             text = patent.get(sec_id)
@@ -259,14 +289,19 @@ class IdeologicalExpressionIssueRule(FormalityRule):
         if not combined:
             return self.passed("未提取到内容")
         issues = []
+        matched = ""
         for expr in self.SENSITIVE_EXPRESSIONS:
             if expr in combined:
                 issues.append(f"出现不当表述「{expr}」")
+                if not matched:
+                    matched = expr
         if issues:
             return self.failed(
                 detail="；".join(issues),
                 suggestion="修正相关表述，确保符合国家法律法规",
                 location="说明书",
+                page=_page,
+                matched_text=matched,
             )
         return self.passed("未发现明显意识形态表述问题")
 

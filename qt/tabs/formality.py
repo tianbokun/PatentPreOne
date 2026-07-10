@@ -6,19 +6,66 @@ import traceback
 
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QLabel,
-    QPushButton, QTextEdit, QGroupBox, QFileDialog, QMessageBox,
+    QPushButton, QTextEdit, QTextBrowser, QGroupBox, QFileDialog, QMessageBox,
     QSlider, QSplitter, QTabWidget, QSizePolicy,
 )
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QTextCursor
 
 from src.formality.pdf_extractor import extract_from_pdf, parse_request_form, render_pdf_pages_html
 from src.formality.checker import ALL_RULE_GROUPS
 from src.formality.models import FormalityReport, ExaminationReport, CheckResult
 from src.formality.report import format_summary, save_report
 from src.proofreading.engine import run_proofreading
-from src.proofreading.report import serialize_report as serialize_proofreading_report
 from qt.workers.base_worker import SyncWorker
+
+SECTION_MAP = {
+    "description": "说明书",
+    "claims": "权利要求书",
+    "abstract": "说明书摘要",
+    "request_form": "发明专利请求书",
+    "full_text": "全文",
+}
+
+
+def _build_card_html(issue: dict) -> str:
+    sev = issue.get("severity", "warning")
+    border_color = {"error": "#e74c3c", "warning": "#f39c12", "info": "#1a73e8"}.get(sev, "#999")
+    icon = {"error": "🔴", "warning": "🟡", "info": "🔵"}.get(sev, "⚪")
+
+    page_num = issue.get("page")
+    orig = (issue.get("original", "") or "").replace("\n", " ")[:60]
+    sugg = (issue.get("suggested", "") or "").replace("\n", " ")[:60]
+    detail = issue.get("detail", "")
+    issue_type = issue.get("issue_type", "")
+    section = issue.get("section", "")
+    confidence = issue.get("confidence", 1.0)
+
+    page_html = ""
+    if page_num and page_num > 0:
+        page_html = f"<a href='page:{page_num}' style='color:#1a73e8;text-decoration:underline;'>第{page_num}页</a>"
+
+    title = f"{icon} {issue_type}"
+    if confidence < 1.0:
+        pct = f"{confidence*100:.0f}%"
+        title += f" <span style='font-size:12px;color:#999;'>置信度 {pct}</span>"
+
+    html = (
+        f"<div style='border:1px solid #e0e0e0;border-radius:6px;padding:10px;margin:8px 0;"
+        f"border-left:4px solid {border_color};'>"
+        f"<div style='font-weight:bold;font-size:14px;'>{title}</div>"
+        f"<div style='margin-top:4px;font-size:12px;color:#666;'>"
+        f"[{section}] {page_html}</div>"
+    )
+    if detail:
+        html += f"<div style='margin-top:4px;font-size:13px;color:#333;'>{detail}</div>"
+    if orig:
+        html += (f"<div style='margin-top:4px;font-size:13px;padding:4px 8px;background:#f8f8f8;"
+                 f"border-radius:4px;'>原文: {orig}</div>")
+    if sugg:
+        html += f"<div style='margin-top:2px;font-size:13px;color:#2e7d32;'>建议: {sugg}</div>"
+    html += "</div>"
+    return html
 
 
 class FormalityTab(QWidget):
@@ -50,6 +97,7 @@ class FormalityTab(QWidget):
 
         row = QHBoxLayout()
         self.file_path = QLabel("未选择文件")
+        self.file_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.file_path.setStyleSheet("color:#999;")
         self.browse_btn = QPushButton("选择 PDF 文件")
         self.check_btn = QPushButton("🔍 开始检查")
@@ -60,6 +108,7 @@ class FormalityTab(QWidget):
         layout.addLayout(row)
 
         self.status_label = QLabel("等待上传...")
+        self.status_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.status_label)
 
         cl.addWidget(g)
@@ -111,14 +160,17 @@ class FormalityTab(QWidget):
         self.conf_slider.valueChanged.connect(self._filter_proofreading)
         slider_row.addWidget(self.conf_slider, 1)
         self.conf_label = QLabel("0.00")
+        self.conf_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         slider_row.addWidget(self.conf_label)
         rl.addLayout(slider_row)
 
-        self.proof_display = QTextEdit()
+        self.proof_display = QTextBrowser()
         self.proof_display.setReadOnly(True)
-        self.proof_display.setMaximumHeight(200)
-        rl.addWidget(QLabel("文本质量检查"))
-        rl.addWidget(self.proof_display)
+        self.proof_display.setMaximumHeight(400)
+        self.proof_display.setOpenLinks(False)
+        self.proof_display.anchorClicked.connect(self._scroll_to_page)
+        rl.addWidget(QLabel("问题列表 (点击页码跳转)"))
+        rl.addWidget(self.proof_display, 1)
 
         splitter.addWidget(right)
         splitter.setSizes([500, 500])
@@ -144,11 +196,11 @@ class FormalityTab(QWidget):
 
         self.check_btn.setEnabled(False)
         self.status_label.setText("⏳ 检查中...")
-        worker = SyncWorker(self._do_check, path)
-        worker.result_ready.connect(self._on_check_done)
-        worker.error_occurred.connect(lambda e: self.status_label.setText(f"❌ {e}"))
-        worker.finished.connect(lambda: self.check_btn.setEnabled(True))
-        worker.start()
+        self._worker = SyncWorker(self._do_check, path)
+        self._worker.result_ready.connect(self._on_check_done)
+        self._worker.error_occurred.connect(lambda e: self.status_label.setText(f"❌ {e}"))
+        self._worker.finished.connect(lambda: self.check_btn.setEnabled(True))
+        self._worker.start()
 
     def _do_check(self, path: str) -> dict:
         patent = extract_from_pdf(path)
@@ -191,11 +243,69 @@ class FormalityTab(QWidget):
             formality_report.warnings.append("未找到「说明书」节")
 
         proof_report = run_proofreading(patent)
-        state_json = serialize_proofreading_report(proof_report)
 
-        pdf_html = render_pdf_pages_html(path, scale=1.2)
-
+        # Build unified issue list
+        unified_issues = []
         cat_order = ["著录项目", "说明书", "权利要求书", "说明书附图", "其他"]
+
+        for cat in cat_order:
+            cr = formality_report.category_reports.get(cat)
+            if cr is None:
+                continue
+            for r in cr.results:
+                if r.passed:
+                    continue
+                p = (r.page + 1) if r.page is not None else None
+                unified_issues.append({
+                    "page": p,
+                    "original": r.matched_text or "",
+                    "detail": f"{r.title}: {r.detail}",
+                    "suggested": r.suggestion or "",
+                    "issue_type": r.title,
+                    "layer": "formality",
+                    "confidence": 1.0,
+                    "section": cat,
+                    "severity": r.severity or "warning",
+                })
+
+        for i in proof_report.issues:
+            conf = getattr(i, 'confidence', 1.0)
+            sev = "error" if conf >= 0.8 else "warning" if conf >= 0.6 else "info"
+            sec = SECTION_MAP.get(getattr(i, 'section', ''), getattr(i, 'section', ''))
+            p = max(getattr(i, 'page', None) or 0, 0) + 1
+            unified_issues.append({
+                "page": p,
+                "original": getattr(i, 'original', '') or '',
+                "detail": getattr(i, 'detail', '') or '',
+                "suggested": getattr(i, 'suggested', '') or '',
+                "issue_type": getattr(i, 'issue_type', '') or '',
+                "layer": getattr(i, 'layer', 'formality'),
+                "confidence": conf,
+                "section": sec,
+                "severity": sev,
+            })
+
+        # Correct page numbers via page_for_text (avoids re-opening PDF)
+        # Formality issues: page comes from _sec_page (section-first-page), but the
+        # matched text may be on a later page within the same section → correct it.
+        # Proofreading issues: page is already set to sec.page_range[0] by the engine,
+        # and page_for_text may match the same text in an EARLIER section → skip.
+        for iss in unified_issues:
+            if iss.get("confidence", 1.0) <= 0.999:
+                continue
+            orig = iss.get("original", "")
+            if not orig:
+                continue
+            p = patent.page_for_text(orig)
+            if p is not None:
+                iss["page"] = p + 1
+
+        highlight_issues = [
+            {"page": i["page"], "original": i["original"]}
+            for i in unified_issues if i.get("original")
+        ]
+        pdf_html = render_pdf_pages_html(path, scale=1.2, issues=highlight_issues)
+
         cat_htmls = {}
         for cat in cat_order:
             cr = formality_report.category_reports.get(cat)
@@ -204,13 +314,13 @@ class FormalityTab(QWidget):
                 continue
             cat_htmls[cat] = self._format_category_results(cat, cr)
 
+        state_json = json.dumps(unified_issues, ensure_ascii=False)
         return {
-            "status": f"✅ 检查完成：{formality_report.summary.failed} 项问题（共 {formality_report.summary.total_checks} 项）",
+            "status": f"✅ 检查完成：{formality_report.summary.failed} 项形式问题 + {len(proof_report.issues)} 项文本问题",
             "pdf_html": pdf_html,
             "summary": format_summary(formality_report),
             "cat_htmls": cat_htmls,
             "state_json": state_json,
-            "proof_diag": self._make_diag_md(proof_report),
         }
 
     def _on_check_done(self, result: dict):
@@ -221,8 +331,21 @@ class FormalityTab(QWidget):
             if cat in self.tab_widgets:
                 self.tab_widgets[cat].setHtml(html)
         self._state_json = result["state_json"]
-        self.proof_display.setPlainText(result["proof_diag"])
+        self._filter_proofreading()
         self.conf_slider.setValue(0)
+
+    def _scroll_to_page(self, url):
+        try:
+            page = int(url.path())
+        except (ValueError, TypeError):
+            return
+        doc = self.pdf_viewer.document()
+        cursor = QTextCursor(doc)
+        cursor.movePosition(QTextCursor.Start)
+        found = doc.find(f"第 {page} 页", cursor)
+        if not found.isNull():
+            self.pdf_viewer.setTextCursor(found)
+            self.pdf_viewer.ensureCursorVisible()
 
     def _format_category_results(self, category: str, cat_report) -> str:
         parts = [f"<h4>{category}</h4><ul>"]
@@ -237,18 +360,6 @@ class FormalityTab(QWidget):
         parts.append("</ul>")
         return "".join(parts)
 
-    def _make_diag_md(self, report) -> str:
-        lines = []
-        if hasattr(report, 'section_chars'):
-            for k, v in report.section_chars.items():
-                lines.append(f"{k}: {v} 字")
-        if hasattr(report, 'warnings') and report.warnings:
-            lines.append("警告: " + "; ".join(report.warnings))
-        if hasattr(report, 'issues'):
-            for issue in report.issues:
-                lines.append(f"  - {issue.description} (置信度: {issue.confidence:.2f})")
-        return "\n".join(lines) if lines else "未发现文本质量问题"
-
     def _filter_proofreading(self):
         thresh = self.conf_slider.value() / 100.0
         self.conf_label.setText(f"{thresh:.2f}")
@@ -256,36 +367,34 @@ class FormalityTab(QWidget):
             data = json.loads(self._state_json)
         except (json.JSONDecodeError, TypeError):
             return
-        section_chars = data.get("section_chars", {})
-        warnings = data.get("warnings", [])
-        issues = data.get("issues", [])
 
-        section_labels = {"description": "说明书", "claims": "权利要求书", "abstract": "摘要", "full_text": "全文"}
-        chars_info = " | ".join(
-            f"{section_labels.get(k, k)} {v}字" for k, v in section_chars.items()
-        )
-        diag = f"📊 检查了 {len(section_chars)} 个章节: {chars_info}" if chars_info else ""
-        if warnings:
-            diag += "\n" + " | ".join(warnings[:3])
-
-        if not issues:
-            self.proof_display.setPlainText(diag or "_当前阈值下无匹配问题_")
+        if not isinstance(data, list):
+            self.proof_display.setPlainText("")
             return
 
-        layer_map = {"rule": "规则", "statistical": "统计", "deep": "深度"}
-        rows = ["| 置信度 | 类型 | 章节 | 页码 | 原文节选 | 建议 |",
-                "| :--- | :--- | :--- | :--- | :--- | :--- |"]
-        for i in issues:
-            if i.get("confidence", 0) < thresh:
-                continue
-            pct = f"{i['confidence']*100:.0f}%"
-            layer_label = layer_map.get(i.get("layer", ""), "未知")
-            issue_label = f"{layer_label}-疑似{i.get('issue_type', '')}"
-            orig = i.get("original", "").replace("\n", " ")[:60]
-            sugg = i.get("suggested", "").replace("\n", " ")[:60]
-            rows.append(f"| {pct} | {issue_label} | {i.get('section', '')} | {i.get('page', 1)} | {orig} | {sugg} |")
-        table = "\n".join(rows)
-        self.proof_display.setPlainText(diag + "\n\n" + table if diag else table)
+        issues = data
+        total = len(issues)
+        filtered = [i for i in issues if i.get("confidence", 0) >= thresh]
+
+        parts = []
+        parts.append(
+            f"<div style='padding:8px 12px;background:#f0f7ff;border-radius:6px;margin-bottom:8px;"
+            f"font-size:13px;color:#1a73e8;border:1px solid #cce5ff;'>"
+            f"📋 共发现 {total} 项问题"
+            f"{' | 阈值 ≥ ' + str(int(thresh*100)) + '%' if thresh > 0 else ''}</div>"
+        )
+
+        if not filtered:
+            self.proof_display.setHtml(
+                "".join(parts) + "<p style='color:#999;font-size:14px;'>当前阈值下无问题</p>"
+            )
+            return
+
+        parts.append("<h4 style='color:#333;margin:12px 0 4px;'>问题列表</h4>")
+        for i in filtered:
+            parts.append(_build_card_html(i))
+
+        self.proof_display.setHtml("\n".join(parts))
 
     def refresh_all(self):
         pass

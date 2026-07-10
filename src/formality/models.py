@@ -12,6 +12,8 @@ class CheckResult:
     detail: str = ""
     suggestion: str = ""
     location: str = ""
+    page: Optional[int] = None
+    matched_text: str = ""
 
 
 @dataclass
@@ -26,10 +28,22 @@ class PatentApplication:
     sections: dict[str, SectionText] = field(default_factory=dict)
     images: list[ExtractedImage] = field(default_factory=list)
     raw_text: str = ""
+    _pages_text: list[tuple[int, str]] = field(default_factory=list, repr=False)
 
     def get(self, key: str) -> Optional[str]:
         s = self.sections.get(key)
         return s.text if s else None
+
+    def page_for_text(self, needle: str) -> Optional[int]:
+        offset = self.raw_text.find(needle)
+        if offset < 0:
+            return None
+        pos = 0
+        for page_num, text in self._pages_text:
+            pos += len(text) + 1
+            if pos > offset:
+                return page_num
+        return None
 
 
 @dataclass

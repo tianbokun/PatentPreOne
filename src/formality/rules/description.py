@@ -12,6 +12,7 @@ class TitleConsistencyRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         req_title = request.invention_title
         if not req_title:
             return self.passed("请求书中未提取到发明名称，跳过检查")
@@ -28,6 +29,8 @@ class TitleConsistencyRule(FormalityRule):
                 detail="\n".join(issues),
                 suggestion="将各文档中的发明名称修改为与请求书一致",
                 location="说明书 / 权利要求书 / 摘要",
+                page=_page,
+                matched_text=req_title,
             )
         return self.passed("各文档发明名称与请求书一致")
 
@@ -38,6 +41,7 @@ class MissingDrawingDescriptionRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         desc = patent.get("description")
         if not desc:
             return self.passed("未提取到说明书")
@@ -48,6 +52,7 @@ class MissingDrawingDescriptionRule(FormalityRule):
                 detail="说明书中提及了附图但缺少【附图说明】章节",
                 suggestion="补充【附图说明】章节，简要说明各附图的内容",
                 location="说明书",
+                page=_page,
             )
         return self.passed("附图说明完整")
 
@@ -58,6 +63,7 @@ class MissingFigureFromRefRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         desc = patent.get("description")
         if not desc:
             return self.passed("未提取到说明书")
@@ -74,11 +80,14 @@ class MissingFigureFromRefRule(FormalityRule):
         if drawings_text:
             drawing_labels.update(extract_figure_refs(drawings_text))
 
+        first_ref = sorted(text_refs, key=_fig_sort_key)[0] if text_refs else ""
         if not drawing_labels:
             return self.failed(
                 detail=f"说明书中提及了以下附图：{', '.join(sorted(text_refs, key=_fig_sort_key))}，但说明书附图中没有任何图片或图号标签",
                 suggestion="补充缺少的附图，或删除说明书中对缺失附图的引用",
                 location="说明书 / 说明书附图",
+                page=_page,
+                matched_text=first_ref,
             )
 
         missing = set()
@@ -93,6 +102,8 @@ class MissingFigureFromRefRule(FormalityRule):
                 detail=f"说明书中提及了以下附图，但附图中未找到：{', '.join(valid_refs)}",
                 suggestion="补充缺少的附图，或修改说明书中对附图的引用",
                 location="说明书 / 说明书附图",
+                page=_page,
+                matched_text=valid_refs[0],
             )
         return self.passed("说明书中提及的附图均在附图中存在")
 
@@ -103,6 +114,7 @@ class MissingTableRefRule(FormalityRule):
     severity = "warning"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         desc = patent.get("description")
         if not desc:
             return self.passed("未提取到说明书")
@@ -110,11 +122,14 @@ class MissingTableRefRule(FormalityRule):
         if not table_refs:
             return self.passed("说明书中未提及表格")
         has_table_text = bool(re.search(r'表\s*\d+', desc))
+        first_table_ref = sorted(table_refs, key=_fig_sort_key)[0] if table_refs else ""
         if has_table_text:
             return self.failed(
                 detail=f"说明书中提及了以下表格：{', '.join(sorted(table_refs, key=_fig_sort_key))}，但未能确认存在对应表格（说明书附图中未见表格图片）",
                 suggestion="检查说明书中是否确实包含对应表格，如无则应修改描述",
                 location="说明书",
+                page=_page,
+                matched_text=first_table_ref,
             )
         return self.passed("无异常")
 
@@ -125,6 +140,7 @@ class DuplicateContentHeadingRule(FormalityRule):
     severity = "warning"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         desc = patent.get("description")
         if not desc:
             return self.passed("未提取到说明书")
@@ -134,6 +150,8 @@ class DuplicateContentHeadingRule(FormalityRule):
                 detail=f"说明书中出现{len(matches)}次「发明内容」标题",
                 suggestion="删除重复的【发明内容】标题",
                 location="说明书",
+                page=_page,
+                matched_text="发明内容",
             )
         return self.passed("发明内容标题无重复")
 
@@ -144,6 +162,7 @@ class ContainsSeeAttachmentRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         desc = patent.get("description") or ""
         claims = patent.get("claims") or ""
         combined = desc + "\n" + claims
@@ -154,6 +173,8 @@ class ContainsSeeAttachmentRule(FormalityRule):
                 detail=f"申请文件中出现不规范引用用语：{', '.join(matches[:5])}",
                 suggestion='将"见附件""见附图"等修改为具体的附图/表格编号引用',
                 location="说明书 / 权利要求书",
+                page=_page,
+                matched_text=matches[0],
             )
         return self.passed("未发现不规范用语")
 
@@ -164,6 +185,7 @@ class MissingPeriodEndRule(FormalityRule):
     severity = "warning"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         desc = patent.get("description")
         if not desc:
             return self.passed("未提取到说明书")
@@ -173,6 +195,7 @@ class MissingPeriodEndRule(FormalityRule):
                 detail="说明书正文结尾缺少句号",
                 suggestion="在说明书末尾补充句号",
                 location="说明书结尾",
+                page=_page,
             )
         return self.passed("说明书结尾有句号")
 
@@ -199,6 +222,7 @@ class ContainsIllustrationImageRule(FormalityRule):
                 detail="说明书中含有嵌入式插图（图片不应出现在说明书文字部分）",
                 suggestion="将说明书中的插图移至【说明书附图】部分",
                 location="说明书",
+                page=desc_page_range[0],
             )
         return self.passed("说明书中未发现嵌入式插图")
 
@@ -209,6 +233,7 @@ class DrawingDescriptionMismatchRule(FormalityRule):
     severity = "warning"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         desc = patent.get("description")
         if not desc:
             return self.passed("未提取到说明书")
@@ -225,6 +250,8 @@ class DrawingDescriptionMismatchRule(FormalityRule):
                 detail="；".join(issues),
                 suggestion="修正附图说明，确保与附图一一对应",
                 location="说明书 - 附图说明",
+                page=_page,
+                matched_text=f"图{has_dup_description}" if has_dup_description else "",
             )
         return self.passed("附图说明正常")
 
@@ -242,11 +269,13 @@ class HasTypoRule(FormalityRule):
     }
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
         desc = patent.get("description") or ""
         claims = patent.get("claims") or ""
         abstract = patent.get("abstract") or ""
         combined = desc + "\n" + claims + "\n" + abstract
         issues = []
+        matched = ""
 
         for wrong, correct in self.COMMON_TYPOS.items():
             if wrong == correct:
@@ -254,18 +283,24 @@ class HasTypoRule(FormalityRule):
             count = len(re.findall(re.escape(wrong), combined))
             if count > 0:
                 issues.append(f"「{wrong}」出现{count}次（应为「{correct}」）")
+                if not matched:
+                    matched = wrong
 
         suspicious = re.findall(r'[^\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\u0020-\u007e\u2010-\u206f\u00a0-\u00ff\d\[\]\s]', combined)
         if suspicious:
             unique_suspicious = set(suspicious)
             if unique_suspicious:
                 issues.append(f"发现可疑字符：{' '.join(unique_suspicious)}")
+                if not matched:
+                    matched = next(iter(unique_suspicious))
 
         if issues:
             return self.failed(
                 detail="；".join(issues),
                 suggestion="核对并修正错别字",
                 location="说明书 / 权利要求书",
+                page=_page,
+                matched_text=matched,
             )
         return self.passed("未发现明显错别字")
 

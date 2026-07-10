@@ -13,6 +13,7 @@ class DrawingNumberingOrderRule(FormalityRule):
     severity = "error"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "drawings")
         labels = [img.label.strip() for img in patent.images if img.label.strip()]
         if len(labels) <= 1:
             return self.passed("附图数量≤1，无需检查编号顺序")
@@ -32,11 +33,14 @@ class DrawingNumberingOrderRule(FormalityRule):
         duplicates = [k for k, v in Counter(numbers).items() if v > 1]
         if duplicates:
             issues.append(f"存在重复编号：{', '.join(str(d) for d in duplicates)}")
+        first_label = labels[0] if labels else ""
         if issues:
             return self.failed(
                 detail="；".join(issues[:5]),
                 suggestion="调整附图编号，确保从图1开始连续递增且无重复",
                 location="说明书附图",
+                page=_page,
+                matched_text=first_label,
             )
         return self.passed("附图编号顺序正确")
 
@@ -67,6 +71,7 @@ class DrawingClarityRule(FormalityRule):
     severity = "warning"
 
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "drawings")
         if not patent.images:
             return self.passed("无附图")
         import cv2
@@ -86,11 +91,14 @@ class DrawingClarityRule(FormalityRule):
                     unclear.append(f"{img.label}（清晰度指标={lap:.1f}，阈值50）")
             except Exception:
                 unclear.append(f"{img.label}（无法分析）")
+        first_unclear_label = unclear[0].split("（")[0] if unclear else ""
         if unclear:
             return self.failed(
                 detail="不清晰的附图：" + "；".join(unclear[:5]),
                 suggestion="替换为高分辨率清晰图片",
                 location="说明书附图",
+                page=_page,
+                matched_text=first_unclear_label,
             )
         return self.passed("附图清晰度合格")
 
