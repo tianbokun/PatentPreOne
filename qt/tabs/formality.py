@@ -28,7 +28,7 @@ SECTION_MAP = {
 }
 
 
-def _build_card_html(issue: dict) -> str:
+def _build_card_html(issue: dict, index: int) -> str:
     sev = issue.get("severity", "warning")
     border_color = {"error": "#e74c3c", "warning": "#f39c12", "info": "#1a73e8"}.get(sev, "#999")
     icon = {"error": "🔴", "warning": "🟡", "info": "🔵"}.get(sev, "⚪")
@@ -41,31 +41,31 @@ def _build_card_html(issue: dict) -> str:
     section = issue.get("section", "")
     confidence = issue.get("confidence", 1.0)
 
-    page_html = ""
+    page_str = ""
     if page_num and page_num > 0:
-        page_html = f"<a href='page:{page_num}' style='color:#1a73e8;text-decoration:underline;'>第{page_num}页</a>"
+        page_str = f"第{page_num}页"
 
     title = f"{icon} {issue_type}"
     if confidence < 1.0:
         pct = f"{confidence*100:.0f}%"
         title += f" <span style='font-size:12px;color:#999;'>置信度 {pct}</span>"
 
-    html = (
+    inner = (
         f"<div style='border:1px solid #e0e0e0;border-radius:6px;padding:10px;margin:8px 0;"
         f"border-left:4px solid {border_color};'>"
         f"<div style='font-weight:bold;font-size:14px;'>{title}</div>"
         f"<div style='margin-top:4px;font-size:12px;color:#666;'>"
-        f"[{section}] {page_html}</div>"
+        f"[{section}] {page_str}</div>"
     )
     if detail:
-        html += f"<div style='margin-top:4px;font-size:13px;color:#333;'>{detail}</div>"
+        inner += f"<div style='margin-top:4px;font-size:13px;color:#333;'>{detail}</div>"
     if orig:
-        html += (f"<div style='margin-top:4px;font-size:13px;padding:4px 8px;background:#f8f8f8;"
-                 f"border-radius:4px;'>原文: {orig}</div>")
+        inner += (f"<div style='margin-top:4px;font-size:13px;padding:4px 8px;background:#f8f8f8;"
+                  f"border-radius:4px;'>原文: {orig}</div>")
     if sugg:
-        html += f"<div style='margin-top:2px;font-size:13px;color:#2e7d32;'>建议: {sugg}</div>"
-    html += "</div>"
-    return html
+        inner += f"<div style='margin-top:2px;font-size:13px;color:#2e7d32;'>建议: {sugg}</div>"
+    inner += "</div>"
+    return f"<a href='highlight:{index}' style='text-decoration:none;color:inherit;display:block;'>{inner}</a>"
 
 
 class FormalityTab(QWidget):
@@ -109,6 +109,7 @@ class FormalityTab(QWidget):
 
         self.status_label = QLabel("等待上传...")
         self.status_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 
         cl.addWidget(g)
@@ -168,8 +169,8 @@ class FormalityTab(QWidget):
         self.proof_display.setReadOnly(True)
         self.proof_display.setMaximumHeight(400)
         self.proof_display.setOpenLinks(False)
-        self.proof_display.anchorClicked.connect(self._scroll_to_page)
-        rl.addWidget(QLabel("问题列表 (点击页码跳转)"))
+        self.proof_display.anchorClicked.connect(self._on_anchor_click)
+        rl.addWidget(QLabel("问题列表 (点击卡片定位高亮)"))
         rl.addWidget(self.proof_display, 1)
 
         splitter.addWidget(right)
@@ -178,6 +179,9 @@ class FormalityTab(QWidget):
         cl.addWidget(splitter)
 
         self._state_json = "[]"
+        self._pdf_path = None
+        self._all_issues: list[dict] = []
+        self._initial_pdf_html = ""
 
     def _browse(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -283,28 +287,27 @@ class FormalityTab(QWidget):
                 "confidence": conf,
                 "section": sec,
                 "severity": sev,
+                "position": getattr(i, 'position'),
+                "section_key": getattr(i, 'section', ''),
             })
 
-        # Correct page numbers via page_for_text (avoids re-opening PDF)
-        # Formality issues: page comes from _sec_page (section-first-page), but the
-        # matched text may be on a later page within the same section → correct it.
-        # Proofreading issues: page is already set to sec.page_range[0] by the engine,
-        # and page_for_text may match the same text in an EARLIER section → skip.
+        # Correct page numbers via page_for_position / page_for_text
         for iss in unified_issues:
-            if iss.get("confidence", 1.0) <= 0.999:
-                continue
-            orig = iss.get("original", "")
-            if not orig:
-                continue
-            p = patent.page_for_text(orig)
-            if p is not None:
-                iss["page"] = p + 1
+            position = iss.get("position")
+            section_key = iss.get("section_key")
+            if position is not None and section_key:
+                p = patent.page_for_position(section_key, position)
+                if p is not None:
+                    iss["page"] = p + 1
+            else:
+                orig = iss.get("original", "")
+                if not orig:
+                    continue
+                p = patent.page_for_text(orig)
+                if p is not None:
+                    iss["page"] = p + 1
 
-        highlight_issues = [
-            {"page": i["page"], "original": i["original"]}
-            for i in unified_issues if i.get("original")
-        ]
-        pdf_html = render_pdf_pages_html(path, scale=1.2, issues=highlight_issues)
+        pdf_html = render_pdf_pages_html(path, scale=1.2, issues=[])
 
         cat_htmls = {}
         for cat in cat_order:
@@ -325,6 +328,9 @@ class FormalityTab(QWidget):
 
     def _on_check_done(self, result: dict):
         self.status_label.setText(result["status"])
+        self._pdf_path = self.file_path.text()
+        self._initial_pdf_html = result["pdf_html"]
+        self._all_issues = json.loads(result["state_json"])
         self.pdf_viewer.setHtml(result["pdf_html"])
         self.summary_display.setHtml(result["summary"])
         for cat, html in result["cat_htmls"].items():
@@ -334,11 +340,27 @@ class FormalityTab(QWidget):
         self._filter_proofreading()
         self.conf_slider.setValue(0)
 
-    def _scroll_to_page(self, url):
-        try:
-            page = int(url.path())
-        except (ValueError, TypeError):
-            return
+    def _on_anchor_click(self, url):
+        scheme = url.scheme()
+        path = url.path()
+        if scheme == "highlight":
+            try:
+                idx = int(path)
+            except (ValueError, TypeError):
+                return
+            try:
+                self._highlight_issue(idx)
+            except Exception:
+                import traceback
+                self.status_label.setText("❌ " + traceback.format_exc())
+        elif scheme == "page":
+            try:
+                page = int(path)
+            except (ValueError, TypeError):
+                return
+            self._scroll_to_page_num(page)
+
+    def _scroll_to_page_num(self, page: int):
         doc = self.pdf_viewer.document()
         cursor = QTextCursor(doc)
         cursor.movePosition(QTextCursor.Start)
@@ -363,6 +385,11 @@ class FormalityTab(QWidget):
     def _filter_proofreading(self):
         thresh = self.conf_slider.value() / 100.0
         self.conf_label.setText(f"{thresh:.2f}")
+
+        # Reset PDF preview to no highlights on filter change
+        if self._initial_pdf_html:
+            self.pdf_viewer.setHtml(self._initial_pdf_html)
+
         try:
             data = json.loads(self._state_json)
         except (json.JSONDecodeError, TypeError):
@@ -374,7 +401,7 @@ class FormalityTab(QWidget):
 
         issues = data
         total = len(issues)
-        filtered = [i for i in issues if i.get("confidence", 0) >= thresh]
+        filtered = [(idx, i) for idx, i in enumerate(issues) if i.get("confidence", 0) >= thresh]
 
         parts = []
         parts.append(
@@ -391,10 +418,29 @@ class FormalityTab(QWidget):
             return
 
         parts.append("<h4 style='color:#333;margin:12px 0 4px;'>问题列表</h4>")
-        for i in filtered:
-            parts.append(_build_card_html(i))
+        for idx, i in filtered:
+            parts.append(_build_card_html(i, idx))
 
         self.proof_display.setHtml("\n".join(parts))
+
+    def _highlight_issue(self, idx: int):
+        if idx < 0 or idx >= len(self._all_issues):
+            return
+        target = self._all_issues[idx]
+        orig = target.get("original", "") or ""
+        page = target.get("page")
+        if not orig or not page:
+            return
+        try:
+            pdf_html = render_pdf_pages_html(self._pdf_path, scale=1.2, issues=[
+                {"page": page, "original": orig},
+            ])
+        except Exception:
+            import traceback
+            self.status_label.setText("❌ 高亮渲染失败: " + traceback.format_exc())
+            return
+        self.pdf_viewer.setHtml(pdf_html)
+        self._scroll_to_page_num(page)
 
     def refresh_all(self):
         pass

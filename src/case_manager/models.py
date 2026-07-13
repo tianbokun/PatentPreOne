@@ -12,6 +12,7 @@ FILE_TYPES = {
     "rebuttal_pdf": "申请人对于答复的反驳 PDF",
     "revised_application_pdf": "申请人对于答复的修改申请文件 PDF",
     "second_response": "预审员二次答复 Word",
+    "search_report": "检索报告",
 }
 
 REQUIRED_TYPES = {"applicant_pdf", "applicant_word"}
@@ -23,6 +24,7 @@ SUPPORTED_EXTENSIONS = {
     "rebuttal_pdf": ".pdf",
     "revised_application_pdf": (".doc", ".docx", ".wps", ".txt", ".pdf"),
     "second_response": (".doc", ".docx", ".wps", ".txt", ".pdf"),
+    "search_report": (".doc", ".docx", ".wps", ".txt", ".pdf"),
 }
 
 

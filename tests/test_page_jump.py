@@ -7,6 +7,8 @@ import sys, os, json, re
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from unittest.mock import patch, MagicMock
+
 import pytest
 from PyQt5.QtCore import QUrl
 
@@ -676,12 +678,12 @@ class TestUnifiedIssueTreatment:
             "page": 1, "original": "test", "suggested": "",
             "detail": "test", "issue_type": "测试", "section": "著录项目",
             "severity": "error", "confidence": 1.0,
-        })
+        }, 0)
         proof_card = _build_card_html({
             "page": 1, "original": "test", "suggested": "",
             "detail": "test", "issue_type": "测试", "section": "说明书",
             "severity": "error", "confidence": 0.85,
-        })
+        }, 0)
         # Both get the same border color
         assert "border-left:4px solid #e74c3c" in formality_card
         assert "border-left:4px solid #e74c3c" in proof_card
@@ -692,7 +694,7 @@ class TestUnifiedIssueTreatment:
             "page": 1, "original": "", "suggested": "",
             "detail": "", "issue_type": "发明人姓名含外文", "section": "著录项目",
             "severity": "warning", "confidence": 1.0,
-        })
+        }, 0)
         assert "🟡 发明人姓名含外文" in html
         assert "置信度" not in html
 
@@ -702,7 +704,7 @@ class TestUnifiedIssueTreatment:
             "page": 1, "original": "", "suggested": "",
             "detail": "", "issue_type": "疑似错字", "section": "说明书",
             "severity": "warning", "confidence": 0.80,
-        })
+        }, 1)
         assert "🟡 疑似错字" in html
         assert "置信度" in html
         assert "80%" in html
@@ -719,7 +721,7 @@ class TestUnifiedIssueTreatment:
                 "page": 1, "original": "", "suggested": "",
                 "detail": "", "issue_type": "X", "section": "Y",
                 "severity": sev, "confidence": 1.0,
-            })
+            }, 0)
             assert expected_color in html, f"severity={sev} should produce color {expected_color}"
 
     def test_build_card_html_no_layer_reference(self):
@@ -728,48 +730,44 @@ class TestUnifiedIssueTreatment:
             "page": 1, "original": "", "suggested": "",
             "detail": "", "issue_type": "X", "section": "Y",
             "severity": "warning", "confidence": 0.9,
-        })
+        }, 2)
         assert "layer" not in html
 
     def test_build_card_html_href_format(self):
-        """Card HTML must produce clickable page links."""
+        """Card wrapping anchor uses highlight:IDX."""
         html = _build_card_html({
             "page": 3, "original": "test", "suggested": "",
             "detail": "", "issue_type": "X", "section": "Y",
             "severity": "warning", "confidence": 1.0,
-        })
-        assert "href='page:3'" in html
-        assert ">第3页<" in html
+        }, 5)
+        assert "href='highlight:5'" in html, f"Expected href='highlight:5' in card HTML"
+        assert "第3页" in html
 
     def test_build_card_html_no_page_no_href(self):
-        """Card with no page number must not have a page link."""
+        """Card with no page number shows no page text."""
         html = _build_card_html({
             "page": None, "original": "", "suggested": "",
             "detail": "", "issue_type": "X", "section": "Y",
             "severity": "warning", "confidence": 1.0,
-        })
-        assert "page:" not in html
+        }, 3)
         assert "第" not in html
 
-    # ── 5. Page correction loop: proofreading issues NOT overwritten ──
+    # ── 5. Page correction loop: proofreading position-based correction ──
 
-    def test_proofreading_issues_keep_their_page_after_correction(self, patent_wide_gap):
-        """Proofreading issues (confidence<1.0) must NOT have their page
-        overwritten by page_for_text, which may find the same text in an
-        earlier section.
-
-        Scenario: two proofreading issues from 权利要求书 (claims, pages 7-9)
-        have original text that also appears in 说明书 (description, pages 3-5)
-        or 发明专利请求书 (request_form, page 0).
-        page_for_text would return the WRONG section's page — the fix prevents this.
+    def test_proofreading_page_for_position(self, patent_wide_gap):
+        """Proofreading issues with position get pages corrected via page_for_position.
+        Formality issues (no position) still use page_for_text.
         """
+        claims_text = patent_wide_gap.get("claims")
         issues = [
             {"page": 8, "original": "测试", "section": "权利要求书",
              "confidence": 0.85, "severity": "warning", "layer": "rule",
-             "issue_type": "疑似错字", "detail": "", "suggested": ""},
+             "issue_type": "疑似错字", "detail": "", "suggested": "",
+             "position": claims_text.find("测试"), "section_key": "claims"},
             {"page": 8, "original": "如权利要求", "section": "权利要求书",
              "confidence": 0.70, "severity": "warning", "layer": "statistical",
-             "issue_type": "段落截断", "detail": "", "suggested": ""},
+             "issue_type": "段落截断", "detail": "", "suggested": "",
+             "position": claims_text.find("如权利要求"), "section_key": "claims"},
         ]
         # Formality issue from 说明书 where page_for_text IS needed
         # "背景技术" is on page 4 (0-indexed) of patent_wide_gap, NOT the section
@@ -784,21 +782,27 @@ class TestUnifiedIssueTreatment:
 
         # Simulate _do_check() correction loop EXACTLY
         for iss in all_issues:
-            if iss.get("confidence", 1.0) <= 0.999:
-                continue
-            orig = iss.get("original", "")
-            if not orig:
-                continue
-            p = patent_wide_gap.page_for_text(orig)
-            if p is not None:
-                iss["page"] = p + 1
+            position = iss.get("position")
+            section_key = iss.get("section_key")
+            if position is not None and section_key:
+                p = patent_wide_gap.page_for_position(section_key, position)
+                if p is not None:
+                    iss["page"] = p + 1
+            else:
+                orig = iss.get("original", "")
+                if not orig:
+                    continue
+                p = patent_wide_gap.page_for_text(orig)
+                if p is not None:
+                    iss["page"] = p + 1
 
-        # Proofreading issues: page must NOT have changed (both stay at 8)
+        # "测试" is on page 7 (0-indexed) → 8 (1-indexed)
         assert issues[0]["page"] == 8, (
-            f"Proofreading issue page overwritten! Got {issues[0]['page']}, expected 8"
+            f"Proofreading page wrong! Got {issues[0]['page']}, expected 8"
         )
-        assert issues[1]["page"] == 8, (
-            f"Proofreading issue page overwritten! Got {issues[1]['page']}, expected 8"
+        # "如权利要求" first occurrence is on page 8 (0-indexed) → 9 (1-indexed)
+        assert issues[1]["page"] == 9, (
+            f"Proofreading page wrong! Got {issues[1]['page']}, expected 9"
         )
 
         # Formality issue: page SHOULD have been corrected from 4 to 5
@@ -806,45 +810,146 @@ class TestUnifiedIssueTreatment:
             f"Formality issue page NOT corrected! Got {issues_formality[0]['page']}, expected 5"
         )
 
-    def test_proofreading_issues_same_section_same_page(self, patent_wide_gap):
-        """Two proofreading issues from the same section must both have
-        pages within that section's page range, and they must be the same.
-
-        This is the user's bug scenario: if the same section produces two
-        different page numbers, page_for_text incorrectly matched text from
-        a different section.
+    def test_proofreading_issues_within_section(self, patent_wide_gap):
+        """Two proofreading issues from the same section must both get
+        pages within that section's page range via page_for_position.
         """
-        sec = patent_wide_gap.sections["claims"]  # pages 7-9 (0-indexed)
-        expected_page_1idx = sec.page_range[0] + 1  # 8
+        sec = patent_wide_gap.sections["claims"]
+        claims_text = patent_wide_gap.get("claims")
 
         issues = [
-            {"page": expected_page_1idx, "original": "一种测试方法", "section": "权利要求书",
+            {"page": 8, "original": "一种测试方法", "section": "权利要求书",
              "confidence": 0.85, "severity": "warning", "layer": "rule",
-             "issue_type": "疑似错字", "detail": "", "suggested": ""},
-            {"page": expected_page_1idx, "original": "如权利要求", "section": "权利要求书",
+             "issue_type": "疑似错字", "detail": "", "suggested": "",
+             "position": claims_text.find("一种测试方法"), "section_key": "claims"},
+            {"page": 8, "original": "如权利要求", "section": "权利要求书",
              "confidence": 0.70, "severity": "warning", "layer": "statistical",
-             "issue_type": "段落截断", "detail": "", "suggested": ""},
+             "issue_type": "段落截断", "detail": "", "suggested": "",
+             "position": claims_text.find("如权利要求"), "section_key": "claims"},
         ]
 
         # Simulate correction loop
         for iss in issues:
-            if iss.get("confidence", 1.0) <= 0.999:
-                continue
-            orig = iss.get("original", "")
-            if not orig:
-                continue
-            p = patent_wide_gap.page_for_text(orig)
-            if p is not None:
-                iss["page"] = p + 1
+            position = iss.get("position")
+            section_key = iss.get("section_key")
+            if position is not None and section_key:
+                p = patent_wide_gap.page_for_position(section_key, position)
+                if p is not None:
+                    iss["page"] = p + 1
 
-        # Both must still have page=8 (the claims section start page)
-        pages = [i["page"] for i in issues]
-        assert len(set(pages)) == 1, (
-            f"Proofreading issues from same section have DIFFERENT pages: {pages}. "
-            "This means page_for_text matched text from ANOTHER section. "
-            f"Claims section page range: {sec.page_range[0]+1}-{sec.page_range[1]+1}"
+        # Both pages must be within section page range (7-9 0-indexed → 8-10 1-indexed)
+        start_1idx = sec.page_range[0] + 1
+        end_1idx = sec.page_range[1] + 1
+        for idx, iss in enumerate(issues):
+            assert start_1idx <= iss["page"] <= end_1idx, (
+                f"Issue {idx} page {iss['page']} outside section range [{start_1idx}, {end_1idx}]"
+            )
+
+        # "如权利要求" is on page 8, "一种测试方法" is on page 7 — different positions,
+        # so they may have different pages (both within section range)
+        assert issues[0]["page"] == 8, (
+            f"'一种测试方法' page wrong! Got {issues[0]['page']}, expected 8"
         )
-        assert pages[0] == expected_page_1idx, (
-            f"Proofreading issue page changed from {expected_page_1idx} to {pages[0]}, "
-            "but proofreading pages must NOT be corrected"
+        assert issues[1]["page"] == 9, (
+            f"'如权利要求' page wrong! Got {issues[1]['page']}, expected 9"
         )
+
+
+# ── 10. Single-highlight behavior ────────────────────────────────
+
+
+class TestHighlightBehavior:
+    """Verify _highlight_issue renders exactly 1 highlight, not multiple."""
+
+    def test_highlight_issue_renders_single_issue(self):
+        """_highlight_issue must call render_pdf_pages_html with exactly 1 issue.
+        Two different calls must pass two different issue texts.
+
+        This validates the fix for: clicking a card shows ONLY that one
+        highlight in the preview, not all highlights at once.
+        """
+        all_issues = [
+            {"page": 3, "original": "第一种方法", "issue_type": "X",
+             "section": "Y", "severity": "warning", "confidence": 1.0},
+            {"page": 5, "original": "第二种方法", "issue_type": "Y",
+             "section": "Z", "severity": "error", "confidence": 0.85},
+        ]
+
+        with patch("qt.tabs.formality.render_pdf_pages_html") as mock_render:
+            mock_render.return_value = "<div>mock</div>"
+
+            tab = MagicMock()
+            tab._all_issues = all_issues
+            tab._pdf_path = "/fake.pdf"
+            tab.pdf_viewer = MagicMock()
+            tab._scroll_to_page_num = MagicMock()
+
+            from qt.tabs.formality import FormalityTab
+            FormalityTab._highlight_issue(tab, 0)
+
+            args, kwargs = mock_render.call_args
+            assert len(kwargs.get("issues", [])) == 1, (
+                f"Expected 1 issue in render_pdf_pages_html, got {len(kwargs.get('issues', []))}"
+            )
+            assert kwargs["issues"][0]["original"] == "第一种方法", (
+                f"Expected '第一种方法', got '{kwargs['issues'][0]['original']}'"
+            )
+
+            FormalityTab._highlight_issue(tab, 1)
+
+            args, kwargs = mock_render.call_args
+            assert len(kwargs.get("issues", [])) == 1, (
+                f"Expected 1 issue in render_pdf_pages_html, got {len(kwargs.get('issues', []))}"
+            )
+            assert kwargs["issues"][0]["original"] == "第二种方法", (
+                f"Expected '第二种方法', got '{kwargs['issues'][0]['original']}'"
+            )
+
+    def test_highlight_issue_out_of_range_does_nothing(self):
+        """_highlight_issue with invalid index must not call render_pdf_pages_html."""
+        with patch("qt.tabs.formality.render_pdf_pages_html") as mock_render:
+            tab = MagicMock()
+            tab._all_issues = [
+                {"page": 1, "original": "test", "issue_type": "X",
+                 "section": "Y", "severity": "warning", "confidence": 1.0},
+            ]
+            tab._pdf_path = "/fake.pdf"
+            tab.pdf_viewer = MagicMock()
+
+            from qt.tabs.formality import FormalityTab
+
+            FormalityTab._highlight_issue(tab, -1)  # out of range
+            mock_render.assert_not_called()
+
+            FormalityTab._highlight_issue(tab, 5)   # out of range
+            mock_render.assert_not_called()
+
+    def test_highlight_issue_no_original_does_nothing(self):
+        """_highlight_issue with empty original must not call render_pdf_pages_html."""
+        with patch("qt.tabs.formality.render_pdf_pages_html") as mock_render:
+            tab = MagicMock()
+            tab._all_issues = [
+                {"page": 1, "original": "", "issue_type": "X",
+                 "section": "Y", "severity": "warning", "confidence": 1.0},
+            ]
+            tab._pdf_path = "/fake.pdf"
+            tab.pdf_viewer = MagicMock()
+
+            from qt.tabs.formality import FormalityTab
+            FormalityTab._highlight_issue(tab, 0)
+            mock_render.assert_not_called()
+
+    def test_highlight_issue_no_page_does_nothing(self):
+        """_highlight_issue with no page must not call render_pdf_pages_html."""
+        with patch("qt.tabs.formality.render_pdf_pages_html") as mock_render:
+            tab = MagicMock()
+            tab._all_issues = [
+                {"page": None, "original": "test", "issue_type": "X",
+                 "section": "Y", "severity": "warning", "confidence": 1.0},
+            ]
+            tab._pdf_path = "/fake.pdf"
+            tab.pdf_viewer = MagicMock()
+
+            from qt.tabs.formality import FormalityTab
+            FormalityTab._highlight_issue(tab, 0)
+            mock_render.assert_not_called()

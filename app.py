@@ -1230,6 +1230,12 @@ with gr.Blocks(title="IP预审智能系统") as app:
                                 sr_upload = gr.UploadButton("📂 选择文件", scale=1, size="sm", file_types=[".docx"], file_count="single")
                                 sr_prev_btn = gr.Button("预览", scale=1, size="sm")
                                 sr_del_btn = gr.Button("移除", scale=1, size="sm")
+                            gr.Markdown("**检索报告**")
+                            with gr.Row():
+                                report_path = gr.Textbox(label="路径", scale=4, interactive=False)
+                                report_upload = gr.UploadButton("📂 选择文件", scale=1, size="sm", file_types=[".doc", ".docx", ".wps", ".txt", ".pdf"], file_count="single")
+                                report_prev_btn = gr.Button("预览", scale=1, size="sm")
+                                report_del_btn = gr.Button("移除", scale=1, size="sm")
                 with gr.Accordion("🔍 文件预览", open=False):
                     case_preview = gr.HTML("请选择一个文件进行预览")
                 with gr.Accordion("🧩 语段模板 / AI 辅助（开发中）", open=False):
@@ -2497,7 +2503,7 @@ with gr.Blocks(title="IP预审智能系统") as app:
         rows = [[c.case_name, c.status, c.created_at, c.updated_at] for c in cases]
         return ids, rows
 
-    _detail_empty = ("", "", "进行中", "", "", "", "", "")
+    _detail_empty = ("", "", "进行中", "", "", "", "", "", "")
 
     def _clear_detail():
         return _detail_empty + ("请选择一个文件进行预览", "")
@@ -2513,13 +2519,14 @@ with gr.Blocks(title="IP预审智能系统") as app:
             c.get_file("first_response").file_path if c.get_file("first_response") else "",
             c.get_file("rebuttal_pdf").file_path if c.get_file("rebuttal_pdf") else "",
             c.get_file("second_response").file_path if c.get_file("second_response") else "",
+            c.get_file("search_report").file_path if c.get_file("search_report") else "",
             "请选择一个文件进行预览",
             "",
         )
 
     _detail_outputs = [
         selected_case_id, detail_case_name, detail_status,
-        pdf_path, word_path, fr_path, rebuttal_path, sr_path,
+        pdf_path, word_path, fr_path, rebuttal_path, sr_path, report_path,
         case_preview, case_msg,
     ]
 
@@ -2617,6 +2624,7 @@ with gr.Blocks(title="IP预审智能系统") as app:
         ("first_response", fr_upload, fr_prev_btn, fr_del_btn, fr_path),
         ("rebuttal_pdf", rebuttal_upload, rebuttal_prev_btn, rebuttal_del_btn, rebuttal_path),
         ("second_response", sr_upload, sr_prev_btn, sr_del_btn, sr_path),
+        ("search_report", report_upload, report_prev_btn, report_del_btn, report_path),
     ]
 
     def _handle_upload(file_data, case_id, file_type):

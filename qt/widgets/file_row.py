@@ -21,6 +21,7 @@ class FileRow(QWidget):
         "rebuttal_pdf": "PDF 文件 (*.pdf)",
         "second_response": "可编辑文档 (*.doc *.docx *.wps *.txt *.pdf)",
         "revised_application_pdf": "可编辑文档 (*.doc *.docx *.wps *.txt *.pdf)",
+        "search_report": "可编辑文档 (*.doc *.docx *.wps *.txt *.pdf)",
     }
 
     def __init__(self, file_type: str, label: str, required: bool = False, parent=None):
@@ -42,6 +43,7 @@ class FileRow(QWidget):
         layout.addWidget(self.label)
 
         self.path_label = QLabel("（未选择）")
+        self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.path_label.setStyleSheet("color:#999;")
         self.path_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         layout.addWidget(self.path_label, 1)

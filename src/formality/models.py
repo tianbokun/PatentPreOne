@@ -45,6 +45,18 @@ class PatentApplication:
                 return page_num
         return None
 
+    def page_for_position(self, section_key: str, position: int) -> Optional[int]:
+        sec = self.sections.get(section_key)
+        if not sec:
+            return None
+        start, end = sec.page_range
+        cumulative = 0
+        for page_num, text in self._pages_text[start:end + 1]:
+            if position < cumulative + len(text):
+                return page_num
+            cumulative += len(text) + 1
+        return None
+
 
 @dataclass
 class ExtractedImage:
