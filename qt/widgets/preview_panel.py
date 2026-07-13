@@ -16,6 +16,7 @@ class PreviewPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.header = QLabel("预览")
+        self.header.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.header.setStyleSheet(
             "font-weight:bold;padding:8px 12px;background:#f0f0f0;border-bottom:1px solid #ddd;"
         )

@@ -148,11 +148,11 @@ class ApiManageTab(QWidget):
         self.test_btn.setEnabled(False)
         self.test_result.setText("⏳ 测试中...")
         self.model_combo.clear()
-        worker = AsyncWorker(test_connection, name, url, key)
-        worker.result_ready.connect(self._on_test_done)
-        worker.error_occurred.connect(lambda e: self.test_result.setText(f"❌ {e}"))
-        worker.finished.connect(lambda: self.test_btn.setEnabled(True))
-        worker.start()
+        self._worker = AsyncWorker(test_connection, name, url, key)
+        self._worker.result_ready.connect(self._on_test_done)
+        self._worker.error_occurred.connect(lambda e: self.test_result.setText(f"❌ {e}"))
+        self._worker.finished.connect(lambda: self.test_btn.setEnabled(True))
+        self._worker.start()
 
     def _on_test_done(self, result):
         msg, models = result
@@ -377,11 +377,11 @@ class ApiManageTab(QWidget):
         self.api_status_btn.clicked.connect(self._check_api)
 
     def _start_api(self):
-        worker = SyncWorker(self._do_start_api)
-        worker.result_ready.connect(lambda msg: self.api_control_msg.setText(msg))
-        worker.error_occurred.connect(lambda e: self.api_control_msg.setText(f"❌ {e}"))
+        self._worker = SyncWorker(self._do_start_api)
+        self._worker.result_ready.connect(lambda msg: self.api_control_msg.setText(msg))
+        self._worker.error_occurred.connect(lambda e: self.api_control_msg.setText(f"❌ {e}"))
         self.api_control_msg.setText("⏳ 执行中...")
-        worker.start()
+        self._worker.start()
 
     def _do_start_api(self) -> str:
         pm2 = "/home/user/miniconda3/envs/swift/bin/pm2"
@@ -425,11 +425,11 @@ class ApiManageTab(QWidget):
             return f"❌ 执行出错: {str(e)}"
 
     def _check_api(self):
-        worker = SyncWorker(self._do_check_api)
-        worker.result_ready.connect(lambda msg: self.api_control_msg.setText(msg))
-        worker.error_occurred.connect(lambda e: self.api_control_msg.setText(f"❌ {e}"))
+        self._worker = SyncWorker(self._do_check_api)
+        self._worker.result_ready.connect(lambda msg: self.api_control_msg.setText(msg))
+        self._worker.error_occurred.connect(lambda e: self.api_control_msg.setText(f"❌ {e}"))
         self.api_control_msg.setText("⏳ 检查中...")
-        worker.start()
+        self._worker.start()
 
     def _do_check_api(self) -> str:
         pm2 = "/home/user/miniconda3/envs/swift/bin/pm2"
@@ -480,13 +480,13 @@ class ApiManageTab(QWidget):
         self.test_providers_btn.clicked.connect(self._test_providers)
 
     def _test_providers(self):
-        worker = SyncWorker(self._do_test_providers)
-        worker.result_ready.connect(lambda msg: self.provider_output.setHtml(msg))
-        worker.error_occurred.connect(lambda e: self.provider_output.setPlainText(f"❌ {e}"))
+        self._worker = SyncWorker(self._do_test_providers)
+        self._worker.result_ready.connect(lambda msg: self.provider_output.setHtml(msg))
+        self._worker.error_occurred.connect(lambda e: self.provider_output.setPlainText(f"❌ {e}"))
         self.test_providers_btn.setText("⏳ 测试中...")
         self.test_providers_btn.setEnabled(False)
-        worker.finished.connect(lambda: self._provider_done())
-        worker.start()
+        self._worker.finished.connect(lambda: self._provider_done())
+        self._worker.start()
 
     def _provider_done(self):
         self.test_providers_btn.setText("🔄 测试所有提供商")

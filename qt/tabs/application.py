@@ -127,11 +127,11 @@ class ApplicationTab(QWidget):
 
         self.create_btn.setEnabled(False)
         self.create_msg.setText("⏳ 创建中...")
-        worker = SyncWorker(self._do_create, title, applicant, files)
-        worker.result_ready.connect(self._on_create_done)
-        worker.error_occurred.connect(lambda e: self.create_msg.setText(f"❌ {e}"))
-        worker.finished.connect(lambda: self.create_btn.setEnabled(True))
-        worker.start()
+        self._worker = SyncWorker(self._do_create, title, applicant, files)
+        self._worker.result_ready.connect(self._on_create_done)
+        self._worker.error_occurred.connect(lambda e: self.create_msg.setText(f"❌ {e}"))
+        self._worker.finished.connect(lambda: self.create_btn.setEnabled(True))
+        self._worker.start()
 
     def _do_create(self, title: str, applicant: str, files: dict) -> str:
         app_id = app_manager.create(

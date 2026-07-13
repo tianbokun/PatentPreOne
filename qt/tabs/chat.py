@@ -25,6 +25,7 @@ class ChatBubble(QWidget):
         layout.setContentsMargins(8, 4, 8, 4)
 
         label = QLabel(content)
+        label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         label.setWordWrap(True)
         label.setTextFormat(Qt.RichText)
         label.setMinimumWidth(200)

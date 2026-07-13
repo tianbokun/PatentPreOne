@@ -129,10 +129,10 @@ class PatentExamTab(QWidget):
         app_id = self.app_dropdown.itemData(index)
         if not app_id:
             return
-        worker = SyncWorker(self._load_patent_from_app, app_id)
-        worker.result_ready.connect(lambda msg: self.load_result.setText(msg))
-        worker.error_occurred.connect(lambda e: self.load_result.setText(f"❌ {e}"))
-        worker.start()
+        self._worker = SyncWorker(self._load_patent_from_app, app_id)
+        self._worker.result_ready.connect(lambda msg: self.load_result.setText(msg))
+        self._worker.error_occurred.connect(lambda e: self.load_result.setText(f"❌ {e}"))
+        self._worker.start()
 
     def _load_patent_from_app(self, app_id: str) -> str:
         app = app_manager.get(app_id)
@@ -168,11 +168,11 @@ class PatentExamTab(QWidget):
             return
         self.parse_btn.setEnabled(False)
         self.parse_result.setText("⏳ 解析中...")
-        worker = SyncWorker(self._do_parse, path)
-        worker.result_ready.connect(self._on_parse_done)
-        worker.error_occurred.connect(lambda e: self.parse_result.setText(f"❌ {e}"))
-        worker.finished.connect(lambda: self.parse_btn.setEnabled(True))
-        worker.start()
+        self._worker = SyncWorker(self._do_parse, path)
+        self._worker.result_ready.connect(self._on_parse_done)
+        self._worker.error_occurred.connect(lambda e: self.parse_result.setText(f"❌ {e}"))
+        self._worker.finished.connect(lambda: self.parse_btn.setEnabled(True))
+        self._worker.start()
 
     def _do_parse(self, path: str) -> str:
         self.patent = PatentParser.parse(path)
@@ -241,15 +241,15 @@ class PatentExamTab(QWidget):
             return
         self.ref_add_btn.setEnabled(False)
         self.ref_result.setText("⏳ 解析中...")
-        worker = SyncWorker(
+        self._worker = SyncWorker(
             self._do_add_ref, path,
             self.ref_novelty.isChecked(),
             self.ref_inventive.isChecked(),
         )
-        worker.result_ready.connect(self._on_add_ref_done)
-        worker.error_occurred.connect(lambda e: self.ref_result.setText(f"❌ {e}"))
-        worker.finished.connect(lambda: self.ref_add_btn.setEnabled(True))
-        worker.start()
+        self._worker.result_ready.connect(self._on_add_ref_done)
+        self._worker.error_occurred.connect(lambda e: self.ref_result.setText(f"❌ {e}"))
+        self._worker.finished.connect(lambda: self.ref_add_btn.setEnabled(True))
+        self._worker.start()
 
     def _do_add_ref(self, path: str, for_novelty: bool, for_inventive: bool) -> str:
         doc = PatentParser.parse_reference(path)
@@ -333,6 +333,7 @@ class PatentExamTab(QWidget):
         layout = QVBoxLayout(g)
 
         self.progress_info = QLabel("等待开始...")
+        self.progress_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.progress_info.setWordWrap(True)
         layout.addWidget(self.progress_info)
 

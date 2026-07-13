@@ -217,6 +217,7 @@ class QuickCompareTab(QWidget):
         layout.addLayout(row2)
 
         self.status_display = QLabel("等待开始...")
+        self.status_display.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.status_display)
 
         cl.addWidget(g)
