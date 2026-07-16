@@ -30,6 +30,7 @@ from src.agents.quick_compare import QuickNoveltyAgent, QuickInventiveStepAgent
 from src.chat.engine import ChatEngine
 from src.case_manager.db import CaseRepo
 from src.case_manager.preview import preview_doc, preview_pdf
+from src.annotation.db import AnnotationRepo, ISSUE_TYPE_PREFIXED, ISSUE_TYPE_GROUPS
 
 from src.domain import ApplicationFileSet, FILE_TYPE_DEFINITIONS, FILE_TYPE_KEYS, FILE_TYPE_DISPLAY
 
@@ -1541,6 +1542,38 @@ with gr.Blocks(title="IP预审智能系统") as app:
                     formality_json_path = gr.State("")
                     formality_state = gr.State()
 
+            with gr.TabItem("🏷 标注管理"):
+                gr.Markdown("### 标注管理 — 收集 FP/FN 数据用于优化规则和模型")
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        ann_case_id = gr.Textbox(label="案件编号", info="用于区分不同专利", placeholder="如 CN202310123456")
+                        load_btn = gr.Button("📂 从最新检查结果加载", variant="primary")
+                        ann_upload = gr.File(label="或上传 JSON 文件", file_types=[".json"])
+                        ann_status = gr.Textbox(label="状态", interactive=False)
+                        fn_issue_type = gr.Dropdown(
+                            label="添加遗漏问题 (FN) — 问题类型",
+                            choices=ISSUE_TYPE_PREFIXED, scale=1,
+                        )
+                        with gr.Row():
+                            fn_page = gr.Number(label="页码", precision=0, minimum=1, scale=1)
+                            fn_confidence = gr.Slider(0.0, 1.0, 1.0, 0.05, label="置信度", scale=2)
+                        fn_original = gr.Textbox(label="原文")
+                        fn_suggested = gr.Textbox(label="建议")
+                        fn_note = gr.Textbox(label="备注")
+                        add_fn_btn = gr.Button("➕ 添加遗漏问题 (FN)")
+                        with gr.Row():
+                            save_ann_btn = gr.Button("💾 保存标注到数据库", variant="primary")
+                            export_ann_btn = gr.Button("📤 导出标注 JSON")
+                    with gr.Column(scale=2):
+                        ann_df = gr.Dataframe(
+                            label="问题列表（双击编辑「判断」列：fp=误报，fn=遗漏）",
+                            headers=["页码", "原文", "问题类型", "章节", "置信度", "严重度", "判断", "备注"],
+                            datatype=["str", "str", "str", "str", "str", "str", "str", "str"],
+                            interactive=True,
+                            wrap=True,
+                        )
+                        ann_stats = gr.Markdown("")
+
             with gr.TabItem("💬 AI 对话", elem_id="chat-tab"):
                 gr.Markdown("### 与 AI 自由对话")
                 chatbot = gr.Chatbot(value=[], label="对话记录", height=500)
@@ -2245,6 +2278,66 @@ with gr.Blocks(title="IP预审智能系统") as app:
             with open("/tmp/proof_debug.json", "w", encoding="utf-8") as _f:
                 _f.write(state_json)
 
+            # ---- Build unified issues list for annotation ----
+            unify_map = {
+                "description": "说明书", "claims": "权利要求书",
+                "abstract": "说明书摘要", "request_form": "发明专利请求书",
+                "full_text": "全文",
+            }
+            unified_issues = []
+            cat_order = ["著录项目", "说明书", "权利要求书", "说明书附图", "其他"]
+            for cat in cat_order:
+                cr = formality_report.category_reports.get(cat)
+                if cr is None:
+                    continue
+                for r in cr.results:
+                    if r.passed:
+                        continue
+                    p = (r.page + 1) if r.page is not None else None
+                    unified_issues.append({
+                        "page": p, "original": r.matched_text or "",
+                        "detail": f"{r.title}: {r.detail}",
+                        "suggested": r.suggestion or "",
+                        "issue_type": r.title, "layer": "formality",
+                        "confidence": 1.0, "section": cat,
+                        "severity": r.severity or "warning",
+                    })
+            for i in proof_report.issues:
+                conf = getattr(i, 'confidence', 1.0)
+                sev = "error" if conf >= 0.8 else "warning" if conf >= 0.6 else "info"
+                sec = unify_map.get(getattr(i, 'section', ''), getattr(i, 'section', ''))
+                p = max(getattr(i, 'page', None) or 0, 0) + 1
+                unified_issues.append({
+                    "page": p, "original": getattr(i, 'original', '') or '',
+                    "detail": getattr(i, 'detail', '') or '',
+                    "suggested": getattr(i, 'suggested', '') or '',
+                    "issue_type": getattr(i, 'issue_type', '') or '',
+                    "layer": getattr(i, 'layer', 'formality'),
+                    "confidence": conf, "section": sec, "severity": sev,
+                    "position": getattr(i, 'position'),
+                    "section_key": getattr(i, 'section', ''),
+                })
+            for iss in unified_issues:
+                position = iss.get("position")
+                section_key = iss.get("section_key")
+                if position is not None and section_key:
+                    p = patent.page_for_position(section_key, position)
+                    if p is not None:
+                        iss["page"] = p + 1
+                else:
+                    orig = iss.get("original", "")
+                    if not orig:
+                        continue
+                    p = patent.page_for_text(orig)
+                    if p is not None:
+                        iss["page"] = p + 1
+            annotation_data = json.dumps({
+                "patent_title": formality_report.patent_title,
+                "issues": unified_issues,
+            }, ensure_ascii=False)
+            with open("/tmp/annotation_ready.json", "w", encoding="utf-8") as _f:
+                _f.write(annotation_data)
+
             json_path = save_formality_report(formality_report, path)
             return (status, pdf_html, summary,
                     cat_outputs[0], cat_outputs[1], cat_outputs[2], cat_outputs[3], cat_outputs[4],
@@ -2442,6 +2535,137 @@ with gr.Blocks(title="IP预审智能系统") as app:
         outputs=[formality_diag],
         show_progress="hidden",
     )
+
+    # ---- 标注管理 ----
+    ann_repo = AnnotationRepo()
+
+    def _ann_load_issues(path) -> tuple[list, str, str]:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            return [], f"❌ 加载失败: {e}", ""
+        if isinstance(data, list):
+            issues = data
+            title = ""
+        else:
+            issues = data.get("issues", [])
+            title = data.get("patent_title", "")
+        df = []
+        for iss in issues:
+            p = str(iss.get("page", "") or "")
+            orig = (iss.get("original", "") or "").replace("\n", " ")[:80]
+            itype = iss.get("issue_type", "")
+            sec = iss.get("section", "")
+            conf = f"{iss.get('confidence', 1.0)*100:.0f}%"
+            sev = iss.get("severity", "")
+            df.append([p, orig, itype, sec, conf, sev, "", ""])
+        cnt = len(issues)
+        stats = f"- **待标注问题**: {cnt} 个\n- **案件**: {title}"
+        return df, f"✅ 已加载 {cnt} 个问题", stats
+
+    def _refresh_ann_stats(df_data):
+        total = len(df_data)
+        fp = sum(1 for r in df_data if len(r) >= 7 and r[6] == "fp")
+        fn = sum(1 for r in df_data if len(r) >= 7 and r[6] == "fn")
+        return f"- **总计**: {total} | **误报(FP)**: {fp} | **遗漏(FN)**: {fn}"
+
+    load_btn.click(
+        fn=lambda: _ann_load_issues("/tmp/annotation_ready.json"),
+        outputs=[ann_df, ann_status, ann_stats],
+        show_progress="hidden",
+    )
+
+    ann_upload.change(
+        fn=lambda f: _ann_load_issues(f.name if hasattr(f, 'name') else f) if f else ([], "", "请上传 JSON 文件"),
+        inputs=[ann_upload],
+        outputs=[ann_df, ann_status, ann_stats],
+        show_progress="hidden",
+    )
+
+    add_fn_btn.click(
+        fn=lambda case_id, itype, page, conf, orig, sugg, note, df_data: (
+            _ann_append_fn(df_data, case_id, itype, page, conf, orig, sugg, note)
+        ),
+        inputs=[ann_case_id, fn_issue_type, fn_page, fn_confidence,
+                fn_original, fn_suggested, fn_note, ann_df],
+        outputs=[ann_df, fn_issue_type, fn_page, fn_original, fn_suggested, fn_note, ann_status],
+        show_progress="hidden",
+    )
+
+    def _ann_append_fn(df_data, case_id, itype, page, conf, orig, sugg, note):
+        full_type = itype
+        group_label = ""
+        for grp_label, types in ISSUE_TYPE_GROUPS:
+            if full_type.startswith(f"[{grp_label}] "):
+                group_label = grp_label
+                full_type = full_type[len(grp_label) + 3:]
+                break
+        if not full_type:
+            full_type = itype
+        page_str = str(int(page)) if page else ""
+        conf_str = f"{conf*100:.0f}%" if conf else "100%"
+        orig_trim = (orig or "").replace("\n", " ")[:80]
+        sugg_trim = (sugg or "").replace("\n", " ")[:80]
+        if df_data is None:
+            df_data = []
+        df_data.append([page_str, orig_trim, full_type, group_label, conf_str, "fn", "fn", note or ""])
+        status = f"✅ 已添加 FN: {full_type}"
+        return df_data, "", None, "", "", "", status
+
+    save_ann_btn.click(
+        fn=lambda case_id, df_data: _ann_save(ann_repo, case_id, df_data),
+        inputs=[ann_case_id, ann_df],
+        outputs=[ann_status, ann_stats],
+        show_progress="hidden",
+    )
+
+    def _ann_save(repo, case_id, df_data):
+        if not case_id.strip():
+            return "⚠️ 请输入案件编号", ""
+        if not df_data:
+            return "⚠️ 没有可保存的数据", ""
+        annotations = []
+        for r in df_data:
+            if len(r) < 7:
+                continue
+            action = r[6].strip().lower() if r[6] else ""
+            if action not in ("fp", "fn"):
+                continue
+            note = r[7] if len(r) >= 8 else ""
+            annotations.append({
+                "action": action,
+                "page": int(r[0]) if r[0].strip().isdigit() else None,
+                "original": r[1],
+                "issue_type": r[2],
+                "section": r[3],
+                "confidence": float(r[4].replace("%", "")) / 100.0 if r[4] else None,
+                "note": note,
+            })
+        if not annotations:
+            return "⚠️ 未找到标注数据（请在「判断」列填写 fp 或 fn）", ""
+        count = repo.save_annotations_batch(case_id, case_id, annotations)
+        stats = _refresh_ann_stats(df_data)
+        return f"✅ 已保存 {count} 条标注", stats
+
+    export_ann_btn.click(
+        fn=lambda case_id: _ann_export(ann_repo, case_id),
+        inputs=[ann_case_id],
+        outputs=[ann_status],
+        show_progress="hidden",
+    )
+
+    def _ann_export(repo, case_id):
+        if not case_id.strip():
+            return "⚠️ 请输入案件编号"
+        try:
+            json_str = repo.export_json(case_id)
+            path = f"/tmp/annotation_export_{case_id}.json"
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(json_str)
+            return f"✅ 已导出 {path}"
+        except Exception as e:
+            return f"❌ 导出失败: {e}"
 
     # ---- AI Chat (Tab 8) ----
     chat_send_btn.click(

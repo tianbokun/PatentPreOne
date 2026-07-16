@@ -8,10 +8,12 @@ from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QLabel,
     QPushButton, QLineEdit, QComboBox, QCheckBox, QTextEdit,
     QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView,
-    QFileDialog, QMessageBox, QSplitter, QSizePolicy,
+    QMessageBox, QSplitter, QSizePolicy,
 )
 from PyQt5.QtCore import Qt, QSize
 from PyQt5.QtGui import QFont
+
+from qt.file_dialogs import get_open_file_name, get_save_file_name
 
 from app.settings import DB_PATH, app_manager, storage
 from src.parser.patent_parser import PatentParser
@@ -152,7 +154,7 @@ class PatentExamTab(QWidget):
         return "❌ 申请无关联文件"
 
     def _browse_patent(self):
-        path, _ = QFileDialog.getOpenFileName(
+        path = get_open_file_name(
             self, "选择专利文件", "", "支持文件 (*.pdf *.doc *.docx *.txt *.xml);;所有文件 (*)"
         )
         if path:
@@ -228,7 +230,7 @@ class PatentExamTab(QWidget):
         self.ref_clear_btn.clicked.connect(self._clear_refs)
 
     def _browse_ref(self):
-        path, _ = QFileDialog.getOpenFileName(
+        path = get_open_file_name(
             self, "选择对比文件", "", "支持文件 (*.pdf *.doc *.docx *.txt *.xml);;所有文件 (*)"
         )
         if path:
@@ -372,7 +374,7 @@ class PatentExamTab(QWidget):
     def _download_report(self):
         if not self._last_report_html:
             return
-        path, _ = QFileDialog.getSaveFileName(
+        path = get_save_file_name(
             self, "保存 HTML 报告", "审查报告.html", "HTML 文件 (*.html)"
         )
         if path:

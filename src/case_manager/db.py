@@ -2,14 +2,26 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import time
 from typing import Optional
 
-from .models import Case, CaseFile, FILE_TYPES, REQUIRED_TYPES
+from .models import Case, CaseFile, FILE_TYPES, MULTI_FILE_TYPES
 
 DB_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data")
 DB_PATH = os.path.join(DB_DIR, "cases.db")
+
+DEFAULT_TEMPLATE_ITEMS = [
+    {"file_type": "applicant_pdf", "display": "申请人合并 PDF", "extensions": ".pdf", "required": True, "multi": False, "visible": True},
+    {"file_type": "applicant_word", "display": "申请人形式检查 Word", "extensions": ".doc,.docx,.wps,.txt,.pdf", "required": True, "multi": False, "visible": True},
+    {"file_type": "first_response", "display": "预审员第一次答复 Word", "extensions": ".doc,.docx,.wps,.txt,.pdf", "required": False, "multi": False, "visible": True},
+    {"file_type": "rebuttal_pdf", "display": "申请人对于答复的反驳 PDF", "extensions": ".pdf", "required": False, "multi": False, "visible": True},
+    {"file_type": "revised_application_pdf", "display": "申请人对于答复的修改申请文件 PDF", "extensions": ".doc,.docx,.wps,.txt,.pdf", "required": False, "multi": False, "visible": True},
+    {"file_type": "second_response", "display": "预审员二次答复 Word", "extensions": ".doc,.docx,.wps,.txt,.pdf", "required": False, "multi": False, "visible": True},
+    {"file_type": "search_report", "display": "检索报告", "extensions": ".doc,.docx,.wps,.txt,.pdf", "required": False, "multi": False, "visible": True},
+    {"file_type": "comparison_files", "display": "检索得到的对比文件", "extensions": ".doc,.docx,.pdf", "required": False, "multi": True, "visible": True},
+]
 
 
 class CaseRepo:
@@ -42,12 +54,23 @@ class CaseRepo:
                     file_path TEXT DEFAULT '',
                     file_size INTEGER DEFAULT 0,
                     added_at TEXT NOT NULL,
+                    display_label TEXT NOT NULL DEFAULT '',
+                    is_multi INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
                 )
             """)
-            # Ensure foreign keys work
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS file_templates (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    items_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                )
+            """)
             conn.execute("PRAGMA foreign_keys = ON")
             self._migrate(conn)
+            self._init_templates(conn)
 
     def _migrate(self, conn):
         cursor = conn.execute("PRAGMA table_info(cases)")
@@ -56,6 +79,24 @@ class CaseRepo:
             conn.execute("ALTER TABLE cases ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
         if "pinned_at" not in cols:
             conn.execute("ALTER TABLE cases ADD COLUMN pinned_at TEXT NOT NULL DEFAULT ''")
+
+        cursor2 = conn.execute("PRAGMA table_info(case_files)")
+        cf_cols = {row[1] for row in cursor2.fetchall()}
+        if "display_label" not in cf_cols:
+            conn.execute("ALTER TABLE case_files ADD COLUMN display_label TEXT NOT NULL DEFAULT ''")
+        if "is_multi" not in cf_cols:
+            conn.execute("ALTER TABLE case_files ADD COLUMN is_multi INTEGER NOT NULL DEFAULT 0")
+
+    def _init_templates(self, conn):
+        count = conn.execute("SELECT COUNT(*) FROM file_templates").fetchone()[0]
+        if count > 0:
+            return
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        tid = Case.new_id()
+        conn.execute(
+            "INSERT INTO file_templates (id, name, is_default, items_json, created_at) VALUES (?, ?, 1, ?, ?)",
+            (tid, "标准预审案件", json.dumps(DEFAULT_TEMPLATE_ITEMS, ensure_ascii=False), now),
+        )
 
     # ---- Cases ----
 
@@ -135,62 +176,233 @@ class CaseRepo:
 
     # ---- Files ----
 
-    def set_file_path(self, case_id: str, file_type: str, file_path: str) -> Optional[CaseFile]:
-        if file_type not in FILE_TYPES:
+    def set_file_path(self, case_id: str, file_type: str, file_path: str,
+                      display_label: str = "") -> Optional[CaseFile]:
+        if not file_type:
             return None
         if not os.path.exists(file_path):
             return None
+        if file_type in MULTI_FILE_TYPES:
+            return self.add_file(case_id, file_type, file_path, display_label=display_label)
         now = time.strftime("%Y-%m-%d %H:%M:%S")
         file_name = os.path.basename(file_path)
         file_size = os.path.getsize(file_path)
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("PRAGMA foreign_keys = ON")
-            # Check if file entry already exists
             existing = conn.execute(
                 "SELECT id FROM case_files WHERE case_id = ? AND file_type = ?",
                 (case_id, file_type),
             ).fetchone()
             if existing:
                 conn.execute(
-                    "UPDATE case_files SET file_name = ?, file_path = ?, file_size = ?, added_at = ? WHERE id = ?",
-                    (file_name, file_path, file_size, now, existing[0]),
+                    "UPDATE case_files SET file_name = ?, file_path = ?, file_size = ?, added_at = ?, display_label = ? WHERE id = ?",
+                    (file_name, file_path, file_size, now, display_label, existing[0]),
                 )
                 file_id = existing[0]
             else:
                 file_id = Case.new_id()
                 conn.execute(
-                    "INSERT INTO case_files (id, case_id, file_type, file_name, file_path, file_size, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (file_id, case_id, file_type, file_name, file_path, file_size, now),
+                    "INSERT INTO case_files (id, case_id, file_type, file_name, file_path, file_size, added_at, display_label) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (file_id, case_id, file_type, file_name, file_path, file_size, now, display_label),
                 )
             self._touch_case(conn, case_id)
             return CaseFile(
                 id=file_id, case_id=case_id, file_type=file_type,
                 file_name=file_name, file_path=file_path,
-                file_size=file_size, added_at=now,
+                file_size=file_size, added_at=now, is_multi=False,
+                display_label=display_label,
             )
 
-    def remove_file(self, case_id: str, file_type: str) -> bool:
+    def add_file(self, case_id: str, file_type: str, file_path: str,
+                 display_label: str = "") -> Optional[CaseFile]:
+        if not file_type:
+            return None
+        if not os.path.exists(file_path):
+            return None
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        file_name = os.path.basename(file_path)
+        file_size = os.path.getsize(file_path)
+        file_id = Case.new_id()
+        is_multi = 1 if file_type in MULTI_FILE_TYPES else 0
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute(
-                "DELETE FROM case_files WHERE case_id = ? AND file_type = ?",
-                (case_id, file_type),
+                "INSERT INTO case_files (id, case_id, file_type, file_name, file_path, file_size, added_at, display_label, is_multi) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (file_id, case_id, file_type, file_name, file_path, file_size, now, display_label, is_multi),
             )
+            self._touch_case(conn, case_id)
+        return CaseFile(
+            id=file_id, case_id=case_id, file_type=file_type,
+            file_name=file_name, file_path=file_path,
+            file_size=file_size, added_at=now,
+            display_label=display_label, is_multi=bool(is_multi),
+        )
+
+    def get_files(self, case_id: str, file_type: str) -> list[CaseFile]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM case_files WHERE case_id = ? AND file_type = ? ORDER BY added_at ASC",
+                (case_id, file_type),
+            ).fetchall()
+            return [CaseFile(**dict(r)) for r in rows]
+
+    def remove_file(self, case_id: str, file_type: str, file_id: Optional[str] = None) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("PRAGMA foreign_keys = ON")
+            if file_id:
+                conn.execute(
+                    "DELETE FROM case_files WHERE case_id = ? AND file_type = ? AND id = ?",
+                    (case_id, file_type, file_id),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM case_files WHERE case_id = ? AND file_type = ?",
+                    (case_id, file_type),
+                )
             if conn.total_changes > 0:
                 self._touch_case(conn, case_id)
                 return True
             return False
 
-    def _load_files(self, conn, case_id: str) -> dict[str, CaseFile]:
+    def copy_case_files(self, case_id: str, dest_dir: str) -> tuple[int, int]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT file_name, file_path FROM case_files WHERE case_id = ? ORDER BY file_type, added_at ASC",
+                (case_id,),
+            ).fetchall()
+        os.makedirs(dest_dir, exist_ok=True)
+        copied = 0
+        skipped = 0
+        for row in rows:
+            src = row["file_path"]
+            if not src or not os.path.isfile(src):
+                skipped += 1
+                continue
+            name = row["file_name"] or os.path.basename(src)
+            dest = os.path.join(dest_dir, name)
+            if os.path.exists(dest):
+                base, ext = os.path.splitext(name)
+                counter = 1
+                while os.path.exists(dest):
+                    dest = os.path.join(dest_dir, f"{base}({counter}){ext}")
+                    counter += 1
+            try:
+                shutil.copy2(src, dest)
+                copied += 1
+            except Exception:
+                skipped += 1
+        return copied, skipped
+
+    # ---- Template CRUD ----
+
+    def list_templates(self) -> list[dict]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, name, is_default, items_json, created_at FROM file_templates ORDER BY is_default DESC, created_at DESC"
+            ).fetchall()
+            result = []
+            for r in rows:
+                d = dict(r)
+                d["items"] = json.loads(d.get("items_json", "[]"))
+                result.append(d)
+            return result
+
+    def get_template(self, template_id: str) -> Optional[dict]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            r = conn.execute(
+                "SELECT id, name, is_default, items_json, created_at FROM file_templates WHERE id = ?",
+                (template_id,),
+            ).fetchone()
+            if not r:
+                return None
+            d = dict(r)
+            d["items"] = json.loads(d.get("items_json", "[]"))
+            return d
+
+    def get_default_template(self) -> Optional[dict]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            r = conn.execute(
+                "SELECT id, name, is_default, items_json, created_at FROM file_templates WHERE is_default = 1 LIMIT 1"
+            ).fetchone()
+            if not r:
+                return None
+            d = dict(r)
+            d["items"] = json.loads(d.get("items_json", "[]"))
+            return d
+
+    def save_template(self, name: str, items: list[dict], set_default: bool = False) -> str:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        tid = Case.new_id()
+        items_json = json.dumps(items, ensure_ascii=False)
+        with sqlite3.connect(self.db_path) as conn:
+            if set_default:
+                conn.execute("UPDATE file_templates SET is_default = 0 WHERE is_default = 1")
+            conn.execute(
+                "INSERT INTO file_templates (id, name, is_default, items_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                (tid, name, 1 if set_default else 0, items_json, now),
+            )
+        return tid
+
+    def update_template(self, template_id: str, name: str, items: list[dict],
+                        set_default: bool = False) -> bool:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        items_json = json.dumps(items, ensure_ascii=False)
+        with sqlite3.connect(self.db_path) as conn:
+            if set_default:
+                conn.execute("UPDATE file_templates SET is_default = 0 WHERE is_default = 1")
+            conn.execute(
+                "UPDATE file_templates SET name = ?, items_json = ?, is_default = ?, created_at = ? WHERE id = ?",
+                (name, items_json, 1 if set_default else 0, now, template_id),
+            )
+            return conn.total_changes > 0
+
+    def delete_template(self, template_id: str) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            tmpl = conn.execute(
+                "SELECT is_default FROM file_templates WHERE id = ?", (template_id,)
+            ).fetchone()
+            if not tmpl:
+                return False
+            conn.execute("DELETE FROM file_templates WHERE id = ?", (template_id,))
+            if tmpl[0] == 1:
+                remaining = conn.execute(
+                    "SELECT id FROM file_templates LIMIT 1"
+                ).fetchone()
+                if remaining:
+                    conn.execute(
+                        "UPDATE file_templates SET is_default = 1 WHERE id = ?",
+                        (remaining[0],),
+                    )
+            return True
+
+    def set_default_template(self, template_id: str) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE file_templates SET is_default = 0 WHERE is_default = 1")
+            conn.execute(
+                "UPDATE file_templates SET is_default = 1 WHERE id = ?", (template_id,),
+            )
+            return conn.total_changes > 0
+
+    # ---- Internal ----
+
+    def _load_files(self, conn, case_id: str) -> dict[str, list[CaseFile]]:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT id, case_id, file_type, file_name, file_path, file_size, added_at FROM case_files WHERE case_id = ?",
+            "SELECT * FROM case_files WHERE case_id = ? ORDER BY file_type, added_at ASC",
             (case_id,),
         ).fetchall()
-        files = {}
+        files: dict[str, list[CaseFile]] = {}
         for row in rows:
-            cf = CaseFile(**dict(row))
-            files[cf.file_type] = cf
+            d = dict(row)
+            ft = d["file_type"]
+            cf = CaseFile(**d)
+            cf.is_multi = bool(cf.is_multi)
+            files.setdefault(ft, []).append(cf)
         return files
 
     def _touch_case(self, conn, case_id: str):

@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import os
+import urllib.parse
+
+from PyQt5.QtCore import QObject, pyqtSlot, QEventLoop, QByteArray
+from PyQt5.QtWidgets import QFileDialog
+from PyQt5.QtDBus import (
+    QDBusInterface, QDBusConnection, QDBusMessage, QDBusArgument,
+)
+
+PORTAL = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+FC_IFACE = "org.freedesktop.portal.FileChooser"
+
+
+def _parent_handle(parent):
+    if parent is not None:
+        wid = parent.effectiveWinId() if hasattr(parent, "effectiveWinId") else None
+        if wid:
+            return f"x11:{int(wid)}"
+    return ""
+
+
+class _PortalChooser(QObject):
+    def __init__(self, want_dir: bool = False):
+        super().__init__()
+        self._loop = None
+        self._result: list[str] = []
+        self._want_dir = want_dir
+
+    @pyqtSlot(QDBusMessage)
+    def _on_response(self, message):
+        args = message.arguments()
+        code = int(args[0])
+        results = args[1]
+        if code == 0:
+            self._result = self._extract_uris(results)
+        if self._loop:
+            self._loop.quit()
+
+    def _extract_uris(self, arg):
+        try:
+            d = dict(arg) if isinstance(arg, QDBusArgument) else (arg or {})
+        except Exception:
+            d = {}
+        uris = []
+        try:
+            raw = d.get("uris") if isinstance(d, dict) else []
+            if isinstance(raw, QDBusArgument):
+                raw = list(raw)
+            for u in (raw or []):
+                if isinstance(u, QByteArray):
+                    u = bytes(u).decode()
+                elif isinstance(u, bytes):
+                    u = u.decode()
+                else:
+                    u = str(u)
+                if u.startswith("file://"):
+                    u = u[7:]
+                u = urllib.parse.unquote(u)
+                uris.append(u)
+        except Exception:
+            pass
+        if not uris and self._want_dir:
+            try:
+                cf = d.get("current_folder") if isinstance(d, dict) else None
+                if cf is not None:
+                    if isinstance(cf, QDBusArgument):
+                        cf = bytes(cf.asByteArray())
+                    if isinstance(cf, QByteArray):
+                        cf = bytes(cf)
+                    if isinstance(cf, bytes):
+                        cf = cf.decode(errors="replace")
+                    if isinstance(cf, str):
+                        if cf.startswith("file://"):
+                            cf = cf[7:]
+                        uris.append(urllib.parse.unquote(cf))
+            except Exception:
+                pass
+        return uris
+
+
+def _call_portal(kind: str, parent, title: str, options: dict = None):
+    bus = QDBusConnection.sessionBus()
+    if not bus.isConnected():
+        return None
+    iface = QDBusInterface(PORTAL, PORTAL_PATH, FC_IFACE, bus)
+    if not iface.isValid():
+        return None
+
+    method = {
+        "open": "OpenFile", "openmulti": "OpenFile",
+        "save": "SaveFile", "dir": "OpenFile",
+    }[kind]
+    opts = {"modal": True}
+    if options:
+        opts.update(options)
+    if kind == "openmulti":
+        opts["multiple"] = True
+    if kind == "dir":
+        opts["directory"] = True
+
+    handle = _parent_handle(parent)
+    title = title or "选择文件"
+    chooser = _PortalChooser(want_dir=(kind == "dir"))
+
+    connected = bus.connect(
+        PORTAL, "", "org.freedesktop.portal.Request",
+        "Response", chooser._on_response,
+    )
+
+    reply = iface.call(method, handle, title, opts)
+    if reply.type() != QDBusMessage.ReplyMessage:
+        return None
+    args = reply.arguments()
+    if not args:
+        return None
+    req_path = args[0]
+    chooser._req_path = req_path
+
+    if connected:
+        from PyQt5.QtCore import QTimer
+        loop = QEventLoop()
+        chooser._loop = loop
+        QTimer.singleShot(120000, loop.quit)
+        loop.exec_()
+        bus.disconnect(
+            PORTAL, "", "org.freedesktop.portal.Request",
+            "Response", chooser._on_response,
+        )
+
+    return chooser._result if chooser._result else None
+
+
+# ── Public wrappers ──────────────────────────────────────
+
+
+def get_existing_directory(parent, title="选择目录", initial="") -> str:
+    res = _call_portal("dir", parent, title)
+    if res is not None and res:
+        p = res[0]
+        if os.path.isfile(p):
+            p = os.path.dirname(p)
+        return p
+    return QFileDialog.getExistingDirectory(
+        parent, title, initial or "", QFileDialog.ShowDirsOnly,
+    )
+
+
+def get_open_file_name(parent, title="选择文件", initial="",
+                       filter_str="所有文件 (*)") -> str:
+    res = _call_portal("open", parent, title)
+    if res is not None and res:
+        return res[0]
+    fp, _ = QFileDialog.getOpenFileName(parent, title, "", filter_str)
+    return fp
+
+
+def get_open_file_names(parent, title="选择文件", initial="",
+                        filter_str="所有文件 (*)") -> list[str]:
+    res = _call_portal("openmulti", parent, title)
+    if res is not None:
+        return res
+    fps, _ = QFileDialog.getOpenFileNames(parent, title, "", filter_str)
+    return fps
+
+
+def get_save_file_name(parent, title="保存文件", initial="",
+                       filter_str="所有文件 (*)") -> str:
+    opts = {}
+    if initial:
+        opts["current_name"] = os.path.basename(initial)
+    res = _call_portal("save", parent, title, opts)
+    if res is not None and res:
+        return res[0]
+    fp, _ = QFileDialog.getSaveFileName(parent, title, initial, filter_str)
+    return fp

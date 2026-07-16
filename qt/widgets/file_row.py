@@ -2,11 +2,13 @@ import os
 
 from PyQt5.QtWidgets import (
     QWidget, QHBoxLayout, QLabel, QPushButton,
-    QFileDialog, QSizePolicy
+    QSizePolicy,
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtCore import QUrl
+
+from qt.file_dialogs import get_open_file_name
 
 
 class FileRow(QWidget):
@@ -22,6 +24,7 @@ class FileRow(QWidget):
         "second_response": "可编辑文档 (*.doc *.docx *.wps *.txt *.pdf)",
         "revised_application_pdf": "可编辑文档 (*.doc *.docx *.wps *.txt *.pdf)",
         "search_report": "可编辑文档 (*.doc *.docx *.wps *.txt *.pdf)",
+        "comparison_files": "文档/PDF (*.doc *.docx *.pdf)",
     }
 
     def __init__(self, file_type: str, label: str, required: bool = False, parent=None):
@@ -70,7 +73,7 @@ class FileRow(QWidget):
 
     def _select_file(self):
         filter_str = self._EXT_FILTERS.get(self.file_type, "所有文件 (*)")
-        path, _ = QFileDialog.getOpenFileName(
+        path = get_open_file_name(
             self, f"选择 {self.label.text()}", "", filter_str
         )
         if not path:

@@ -99,8 +99,8 @@ class ApplicationTab(QWidget):
         self.create_btn.clicked.connect(self._create_application)
 
     def _select_file(self, type_key: str, path_widget: QLineEdit):
-        from PyQt5.QtWidgets import QFileDialog
-        path, _ = QFileDialog.getOpenFileName(
+        from qt.file_dialogs import get_open_file_name
+        path = get_open_file_name(
             self, f"选择 {dict(FILE_TYPE_DEFINITIONS).get(type_key, type_key)}",
             "", "支持文件 (*.pdf *.doc *.docx *.txt *.xml);;所有文件 (*)"
         )

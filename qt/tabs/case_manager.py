@@ -9,10 +9,12 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QAbstractTableModel, QModelIndex, QSortFilterProxyModel
 from PyQt5.QtGui import QFont
 
-from src.case_manager.models import FILE_TYPES, REQUIRED_TYPES
-from src.case_manager.db import CaseRepo
+from src.case_manager.models import FILE_TYPES, MULTI_FILE_TYPES, REQUIRED_TYPES
+from src.case_manager.db import CaseRepo, DEFAULT_TEMPLATE_ITEMS
+from qt.file_dialogs import get_existing_directory
 from qt.widgets.preview_panel import PreviewPanel
 from qt.widgets.file_row import FileRow
+from qt.widgets.multi_file_row import MultiFileRow
 
 
 PinRole = Qt.UserRole + 1
@@ -168,6 +170,7 @@ class CaseManagerTab(QWidget):
 
     def _build_content(self, parent_layout):
         splitter = QSplitter(Qt.Vertical)
+        splitter.setHandleWidth(8)
 
         # Top: table
         table_container = QWidget()
@@ -180,6 +183,7 @@ class CaseManagerTab(QWidget):
         self.sort_proxy.setSortRole(Qt.DisplayRole)
 
         self.case_table = QTableView()
+        self.case_table.setMinimumHeight(120)
         self.case_table.setModel(self.sort_proxy)
         self.case_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.case_table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -193,6 +197,7 @@ class CaseManagerTab(QWidget):
 
         # Bottom: left/right split
         bottom = QSplitter(Qt.Horizontal)
+        bottom.setMinimumHeight(260)
 
         # ── Left panel: form + file rows ──
         self.left_panel = QWidget()
@@ -210,7 +215,9 @@ class CaseManagerTab(QWidget):
 
         bottom.setSizes([500, 400])
         splitter.addWidget(bottom)
-        splitter.setSizes([300, 400])
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 3)
+        splitter.setSizes([220, 480])
         parent_layout.addWidget(splitter, 1)
 
     def _build_form(self, parent_layout):
@@ -232,15 +239,69 @@ class CaseManagerTab(QWidget):
         parent_layout.addLayout(form)
 
     def _build_file_rows(self, parent_layout):
-        parent_layout.addWidget(QLabel("文件清单:"))
+        self._file_rows_container = QWidget()
+        self._file_rows_layout = QVBoxLayout(self._file_rows_container)
+        self._file_rows_layout.setContentsMargins(0, 0, 0, 0)
         self.file_rows = {}
-        for ft, label in FILE_TYPES.items():
-            row = FileRow(ft, label, required=ft in REQUIRED_TYPES)
-            row.file_selected.connect(self._on_file_selected)
-            row.file_removed.connect(self._on_file_removed)
-            row.preview_requested.connect(self._on_preview)
+        self._file_type_display = {}
+        self._rebuild_file_rows_from_template()
+        parent_layout.addWidget(self._file_rows_container)
+
+        parent_layout.addWidget(QLabel(""))
+        self.export_btn = QPushButton("📦 复制导出案件文件")
+        self.export_btn.clicked.connect(self._export_case)
+        self.export_btn.setEnabled(False)
+        self.export_status = QLabel("")
+        self.export_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        parent_layout.addWidget(self.export_btn)
+        parent_layout.addWidget(self.export_status)
+
+    def _rebuild_file_rows_from_template(self):
+        layout = self._file_rows_layout
+        for i in reversed(range(layout.count())):
+            item = layout.takeAt(i)
+            if item.widget():
+                item.widget().deleteLater()
+        self.file_rows.clear()
+        self._file_type_display.clear()
+
+        tmpl = self.repo.get_default_template()
+        items = tmpl["items"] if tmpl else DEFAULT_TEMPLATE_ITEMS
+        visible_items = [i for i in items if i.get("visible", True)]
+
+        layout.addWidget(QLabel("文件清单:"))
+        for item in visible_items:
+            ft = item["file_type"]
+            label = item.get("display", ft)
+            required = item.get("required", ft in REQUIRED_TYPES)
+            multi = item.get("multi", ft in MULTI_FILE_TYPES)
+            self._file_type_display[ft] = label
+            if multi:
+                row = MultiFileRow(ft, label)
+                row.files_changed.connect(self._on_multi_file_changed)
+                row.list_requested.connect(self._show_multi_preview)
+            else:
+                row = FileRow(ft, label, required=required)
+                row.file_selected.connect(self._on_file_selected)
+                row.file_removed.connect(self._on_file_removed)
+                row.preview_requested.connect(self._on_preview)
             self.file_rows[ft] = row
-            parent_layout.addWidget(row)
+            layout.addWidget(row)
+
+    def _ensure_file_rows(self):
+        tmpl = self.repo.get_default_template()
+        items = tmpl["items"] if tmpl else DEFAULT_TEMPLATE_ITEMS
+        desired = {i["file_type"] for i in items if i.get("visible", True)}
+        current = set(self.file_rows.keys())
+        if desired != current:
+            self._rebuild_file_rows_from_template()
+
+    def _show_multi_preview(self, file_type: str):
+        if not self.current_case_id:
+            return
+        label = self._file_type_display.get(file_type, file_type)
+        files = self.repo.get_files(self.current_case_id, file_type)
+        self.preview_panel.show_file_list(label, files)
 
     # ── Signal connections ───────────────────────────────
 
@@ -340,6 +401,7 @@ class CaseManagerTab(QWidget):
 
     def _load_case(self, case):
         self.current_case_id = case.id
+        self._ensure_file_rows()
         self._updating_form = True
         self.name_edit.setText(case.case_name)
         idx = self.status_combo.findText(case.status)
@@ -349,14 +411,19 @@ class CaseManagerTab(QWidget):
         self.delete_btn.setEnabled(True)
         self.pin_btn.setEnabled(True)
         self.pin_btn.setText("取消置顶" if case.is_pinned else "置顶")
+        self.export_btn.setEnabled(True)
         for ft, row in self.file_rows.items():
-            cf = case.get_file(ft)
-            row.set_path(cf.file_path if cf else "")
+            if isinstance(row, MultiFileRow):
+                row.set_files(case.get_files(ft))
+            else:
+                cf = case.get_file(ft)
+                row.set_path(cf.file_path if cf else "")
         self._updating_form = False
         self.preview_panel.clear()
 
     def _clear_form(self):
         self.current_case_id = None
+        self._ensure_file_rows()
         self._updating_form = True
         self.name_edit.clear()
         self.status_combo.setCurrentIndex(0)
@@ -364,15 +431,21 @@ class CaseManagerTab(QWidget):
         self.delete_btn.setEnabled(False)
         self.pin_btn.setEnabled(False)
         self.pin_btn.setText("置顶")
-        for row in self.file_rows.values():
-            row.set_path("")
+        self.export_btn.setEnabled(False)
+        self.export_status.setText("")
+        for ft, row in self.file_rows.items():
+            if isinstance(row, MultiFileRow):
+                row.set_files([])
+            else:
+                row.set_path("")
         self._updating_form = False
         self.preview_panel.clear()
 
     def _on_file_selected(self, file_type: str, file_path: str):
         if not self.current_case_id:
             return
-        self.repo.set_file_path(self.current_case_id, file_type, file_path)
+        label = self._file_type_display.get(file_type, "")
+        self.repo.set_file_path(self.current_case_id, file_type, file_path, display_label=label)
         self._refresh()
 
     def _on_file_removed(self, file_type: str):
@@ -381,5 +454,37 @@ class CaseManagerTab(QWidget):
         self.repo.remove_file(self.current_case_id, file_type)
         self._refresh()
 
+    def _on_multi_file_changed(self, file_type: str):
+        if not self.current_case_id:
+            return
+        row = self.file_rows.get(file_type)
+        if not row or not isinstance(row, MultiFileRow):
+            return
+        label = self._file_type_display.get(file_type, "")
+        self.repo.remove_file(self.current_case_id, file_type)
+        for path in row.get_selected_paths():
+            self.repo.add_file(self.current_case_id, file_type, path, display_label=label)
+        self._refresh()
+        self._show_multi_preview(file_type)
+
     def _on_preview(self, file_path: str):
         self.preview_panel.preview(file_path)
+
+    def _export_case(self):
+        if not self.current_case_id:
+            return
+        dest = get_existing_directory(self, "选择导出目录")
+        if not dest:
+            self.export_status.setText("⚠️ 未选择导出目录")
+            return
+        try:
+            copied, skipped = self.repo.copy_case_files(self.current_case_id, dest)
+        except Exception as e:
+            self.export_status.setText(f"❌ 导出失败: {e}")
+            return
+        n = copied + skipped
+        parts = [f"已复制 {copied}/{n} 个文件"]
+        if skipped:
+            parts.append(f"({skipped} 个跳过)")
+        parts.append(f"到 {dest}")
+        self.export_status.setText("✅ " + " ".join(parts))

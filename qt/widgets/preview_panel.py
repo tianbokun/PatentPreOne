@@ -2,7 +2,7 @@ import os
 
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QScrollArea,
-    QTextEdit, QSizePolicy
+    QTextEdit, QSizePolicy, QListWidget, QListWidgetItem,
 )
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtCore import Qt
@@ -41,10 +41,36 @@ class PreviewPanel(QWidget):
         self.empty_label.setStyleSheet("color:#999;padding:40px;font-size:14px;")
         self.stack.addWidget(self.empty_label)
 
+        self.file_list_widget = QListWidget()
+        self.file_list_widget.setAlternatingRowColors(True)
+        self.file_list_widget.itemDoubleClicked.connect(self._on_file_list_click)
+        self.stack.addWidget(self.file_list_widget)
+
         self.stack.set_current(self.empty_label)
         self.setStyleSheet("background:white;border-left:1px solid #ddd;")
 
     def clear(self):
+        self.stack.set_current(self.empty_label)
+        self.header.setText("预览")
+
+    def show_file_list(self, title: str, files: list):
+        self.file_list_widget.clear()
+        self.header.setText(title)
+        for f in files:
+            path = f.file_path if hasattr(f, 'file_path') else f.get("file_path", "")
+            name = f.file_name if hasattr(f, 'file_name') else f.get("file_name", "")
+            if not name:
+                name = os.path.basename(path) if path else "?"
+            item = QListWidgetItem(name)
+            item.setData(Qt.UserRole, path)
+            item.setToolTip(path)
+            self.file_list_widget.addItem(item)
+        self.stack.set_current(self.file_list_widget)
+
+    def _on_file_list_click(self, item):
+        path = item.data(Qt.UserRole) or ""
+        if path and os.path.exists(path):
+            self.preview(path)
         self.stack.set_current(self.empty_label)
         self.header.setText("预览")
 

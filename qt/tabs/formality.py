@@ -6,11 +6,13 @@ import traceback
 
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QLabel,
-    QPushButton, QTextEdit, QTextBrowser, QGroupBox, QFileDialog, QMessageBox,
+    QPushButton, QTextEdit, QTextBrowser, QGroupBox, QMessageBox,
     QSlider, QSplitter, QTabWidget, QSizePolicy,
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont, QTextCursor
+
+from qt.file_dialogs import get_open_file_name
 
 from src.formality.pdf_extractor import extract_from_pdf, parse_request_form, render_pdf_pages_html
 from src.formality.checker import ALL_RULE_GROUPS
@@ -184,7 +186,7 @@ class FormalityTab(QWidget):
         self._initial_pdf_html = ""
 
     def _browse(self):
-        path, _ = QFileDialog.getOpenFileName(
+        path = get_open_file_name(
             self, "选择专利申请 PDF", "", "PDF 文件 (*.pdf)"
         )
         if path:
