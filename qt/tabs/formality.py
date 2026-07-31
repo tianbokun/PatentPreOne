@@ -2,32 +2,20 @@ from __future__ import annotations
 
 import json
 import os
-import traceback
 
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QLabel,
     QPushButton, QTextEdit, QTextBrowser, QGroupBox, QMessageBox,
-    QSlider, QSplitter, QTabWidget, QSizePolicy,
+    QSlider, QSplitter, QTabWidget,
 )
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont, QTextCursor
+from PyQt5.QtGui import QTextCursor
 
 from qt.file_dialogs import get_open_file_name
 
-from src.formality.pdf_extractor import extract_from_pdf, parse_request_form, render_pdf_pages_html
-from src.formality.checker import ALL_RULE_GROUPS
-from src.formality.models import FormalityReport, ExaminationReport, CheckResult
-from src.formality.report import format_summary, save_report
-from src.proofreading.engine import run_proofreading
+from src.formality.pdf_extractor import render_pdf_pages_html
+from src.formality.report import format_summary
 from qt.workers.base_worker import SyncWorker
-
-SECTION_MAP = {
-    "description": "说明书",
-    "claims": "权利要求书",
-    "abstract": "说明书摘要",
-    "request_form": "发明专利请求书",
-    "full_text": "全文",
-}
 
 
 def _build_card_html(issue: dict, index: int) -> str:
@@ -209,110 +197,16 @@ class FormalityTab(QWidget):
         self._worker.start()
 
     def _do_check(self, path: str) -> dict:
-        patent = extract_from_pdf(path)
-        request_text = patent.get("request_form") or ""
-        request = parse_request_form(request_text)
-
-        from src.formality.checker import _guess_title
-        formality_report = FormalityReport()
-        formality_report.patent_title = request.invention_title or _guess_title(patent)
-
-        for category, rules in ALL_RULE_GROUPS.items():
-            cat_report = ExaminationReport()
-            for rule in rules:
-                try:
-                    result = rule.check(patent, request)
-                except Exception as e:
-                    result = CheckResult(
-                        rule_id=rule.rule_id, title=rule.title,
-                        passed=False, severity="error",
-                        detail=f"检查异常：{e}", suggestion="请人工核实",
-                    )
-                cat_report.results.append(result)
-                cat_report.total_checks += 1
-                if result.passed:
-                    cat_report.passed += 1
-                else:
-                    cat_report.failed += 1
-                formality_report.summary.total_checks += 1
-                if result.passed:
-                    formality_report.summary.passed += 1
-                else:
-                    formality_report.summary.failed += 1
-            formality_report.category_reports[category] = cat_report
-
-        if not patent.get("request_form"):
-            formality_report.warnings.append("未找到「发明专利请求书」节")
-        if not patent.get("drawings"):
-            formality_report.warnings.append("未找到「说明书附图」节")
-        if not patent.get("description"):
-            formality_report.warnings.append("未找到「说明书」节")
-
-        proof_report = run_proofreading(patent)
-
-        # Build unified issue list
-        unified_issues = []
-        cat_order = ["著录项目", "说明书", "权利要求书", "说明书附图", "其他"]
-
-        for cat in cat_order:
-            cr = formality_report.category_reports.get(cat)
-            if cr is None:
-                continue
-            for r in cr.results:
-                if r.passed:
-                    continue
-                p = (r.page + 1) if r.page is not None else None
-                unified_issues.append({
-                    "page": p,
-                    "original": r.matched_text or "",
-                    "detail": f"{r.title}: {r.detail}",
-                    "suggested": r.suggestion or "",
-                    "issue_type": r.title,
-                    "layer": "formality",
-                    "confidence": 1.0,
-                    "section": cat,
-                    "severity": r.severity or "warning",
-                })
-
-        for i in proof_report.issues:
-            conf = getattr(i, 'confidence', 1.0)
-            sev = "error" if conf >= 0.8 else "warning" if conf >= 0.6 else "info"
-            sec = SECTION_MAP.get(getattr(i, 'section', ''), getattr(i, 'section', ''))
-            p = max(getattr(i, 'page', None) or 0, 0) + 1
-            unified_issues.append({
-                "page": p,
-                "original": getattr(i, 'original', '') or '',
-                "detail": getattr(i, 'detail', '') or '',
-                "suggested": getattr(i, 'suggested', '') or '',
-                "issue_type": getattr(i, 'issue_type', '') or '',
-                "layer": getattr(i, 'layer', 'formality'),
-                "confidence": conf,
-                "section": sec,
-                "severity": sev,
-                "position": getattr(i, 'position'),
-                "section_key": getattr(i, 'section', ''),
-            })
-
-        # Correct page numbers via page_for_position / page_for_text
-        for iss in unified_issues:
-            position = iss.get("position")
-            section_key = iss.get("section_key")
-            if position is not None and section_key:
-                p = patent.page_for_position(section_key, position)
-                if p is not None:
-                    iss["page"] = p + 1
-            else:
-                orig = iss.get("original", "")
-                if not orig:
-                    continue
-                p = patent.page_for_text(orig)
-                if p is not None:
-                    iss["page"] = p + 1
+        from src.formality.pipeline import run_full_check
+        result = run_full_check(path, use_csc=True, use_deep=True)
+        formality_report = result["formality_report"]
+        proof_report = result["proof_report"]
+        unified_issues = result["unified_issues"]
 
         pdf_html = render_pdf_pages_html(path, scale=1.2, issues=[])
 
         cat_htmls = {}
-        for cat in cat_order:
+        for cat in ["著录项目", "说明书", "权利要求书", "说明书附图", "其他"]:
             cr = formality_report.category_reports.get(cat)
             if cr is None:
                 cat_htmls[cat] = "<p style='color:#999;'>未检查</p>"
@@ -321,7 +215,7 @@ class FormalityTab(QWidget):
 
         state_json = json.dumps(unified_issues, ensure_ascii=False)
         return {
-            "status": f"✅ 检查完成：{formality_report.summary.failed} 项形式问题 + {len(proof_report.issues)} 项文本问题",
+            "status": f"✅ 检查完成：{formality_report.summary.failed} 项形式问题 + {proof_report.total_issues} 项文本问题",
             "pdf_html": pdf_html,
             "summary": format_summary(formality_report),
             "cat_htmls": cat_htmls,

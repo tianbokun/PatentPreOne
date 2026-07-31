@@ -1,48 +1,73 @@
-## src/proofreading/engine.py
+# src/proofreading/engine.py
 #
-# 三层校对调度器
+# 校对调度器
 #
 # 运行流程:
 #   1. 接收 patent (PatentApplication) 和 request (RequestForm)
 #   2. 对每个包含文本的章节 (说明书/权利要求书/摘要):
-#      a. Layer 1: 规则引擎 (bracket → boundary → typos)
-#      b. Layer 2: 统计模型 (混淆集 + n-gram 频率)
-#      c. Layer 3: (可选) 深度扫描
-#   3. 合并结果, 排序, 输出 ProofreadingReport
+#      a. 规则引擎: bracket → boundary (reflow后) → typos
+#      b. MacBERT 深度扫描 (CSC 模型)
+#      c. (可选) LLM 深度校对
+#   3. ASCII 过滤 (丢弃纯字母/数字改动)
+#   4. 合并结果, 排序, 输出 ProofreadingReport
 #
 # 调用:
 #   from src.proofreading.engine import run_proofreading
 #   report = run_proofreading(patent)
 
 from __future__ import annotations
-from .models import ProofreadingIssue, ProofreadingReport
+from .models import ProofreadingReport
 from .rules.bracket import check_brackets
 from .rules.boundary import check_boundary
 from .rules.typos import check_typos
-from .statistical import check_statistical, load_ngram_model
+from .reflow import reflow_paragraphs
 from .merge import merge_results
-from .report import format_report
+from .deep import check_deep
 
-# Layer 3 (deep) 可选导入
+# Layer 4 (LLM) 可选导入
 try:
-    from .deep import check_deep
-    DEEP_AVAILABLE = True
+    from .csc_llm import check_llm as check_llm
+    LLM_AVAILABLE = True
 except ImportError:
-    DEEP_AVAILABLE = False
+    LLM_AVAILABLE = False
+
+
+def _filter_ascii_only_issues(issues: list) -> list:
+    """丢弃原文↔建议差异仅涉 ASCII 字母/数字的 issue。"""
+    filtered = []
+    for iss in issues:
+        orig = getattr(iss, 'original', '') or ''
+        sug = getattr(iss, 'suggested', '') or ''
+        diff_chars = set()
+        for a, b in zip(orig, sug):
+            if a != b:
+                diff_chars.add(a)
+                diff_chars.add(b)
+        if len(orig) != len(sug):
+            for c in orig[len(sug):]:
+                diff_chars.add(c)
+            for c in sug[len(orig):]:
+                diff_chars.add(c)
+        if diff_chars and all(c.isascii() and (c.isalnum() or c == '_') for c in diff_chars):
+            continue
+        filtered.append(iss)
+    return filtered
 
 
 def run_proofreading(
     patent,
     sections: list[str] | None = None,
+    use_csc: bool = True,
     use_deep: bool = False,
 ) -> ProofreadingReport:
     """
-    对专利文本进行三层校对。
+    对专利文本进行多层校对。
 
     参数:
       patent: PatentApplication 对象 (来自 formality 系统)
       sections: 要检查的章节列表, 默认 ["description", "claims", "abstract"]
-      use_deep: 是否启用 Layer 3 深度扫描 (较慢)
+      use_csc: 是否启用 MacBERT 深度扫描 (约 1-2分钟/篇 CPU)
+      use_deep: 是否启用 LLM 深度校对 (需 LLM 服务)
 
     返回:
       ProofreadingReport 对象
@@ -53,17 +78,9 @@ def run_proofreading(
     report = ProofreadingReport()
     report.patent_title = _guess_title(patent)
 
-    # 如果标准章节都为空, 尝试 full_text
     has_any_text = any(patent.get(sec_id) for sec_id in sections if patent.get(sec_id))
     if not has_any_text and patent.get("full_text"):
         sections = ["full_text"]
-
-    # 加载 n-gram 模型 (Layer 2 需要)
-    ngram_model = None
-    try:
-        ngram_model = load_ngram_model()
-    except Exception:
-        pass
 
     all_issues = []
 
@@ -75,46 +92,39 @@ def run_proofreading(
         page = sec.page_range[0] if sec.page_range else 1
         report.section_chars[sec_id] = len(text.strip())
 
-        # --- Layer 1: 规则引擎 ---
         all_issues.extend(check_brackets(text, section=sec_id, page=page))
-        all_issues.extend(check_boundary(text, section=sec_id, page=page))
+        all_issues.extend(check_boundary(reflow_paragraphs(text), section=sec_id, page=page))
         all_issues.extend(check_typos(text, section=sec_id, page=page))
 
-        # --- Layer 2: 统计模型 ---
-        all_issues.extend(check_statistical(
-            text, section=sec_id, page=page, ngram_model=ngram_model,
-        ))
-
-        # --- Layer 3: 深度扫描 (可选) ---
-        if use_deep and DEEP_AVAILABLE:
+        if use_csc:
             try:
                 all_issues.extend(check_deep(text, section=sec_id, page=page))
             except Exception as e:
-                report.warnings.append(f"深度扫描 {sec_id} 失败: {e}")
+                report.warnings.append(f"MacBERT 扫描 {sec_id} 失败: {e}")
 
-    # 合并去重
+        if use_deep:
+            try:
+                all_issues.extend(check_llm(text, section=sec_id, page=page))
+            except Exception as e:
+                report.warnings.append(f"LLM 校对 {sec_id} 失败: {e}")
+
+    all_issues = _filter_ascii_only_issues(all_issues)
     report.issues = merge_results(all_issues)
     report.total_issues = len(report.issues)
 
-    # 按层统计（放入警告列表前段供报告使用）
     if report.total_issues > 0:
         lc = {}
         for iss in report.issues:
             lc[iss.layer] = lc.get(iss.layer, 0) + 1
         layer_info = []
         layer_info.append(f"规则引擎: {lc.get('rule', 0)} 项")
-        layer_info.append(f"统计模型: {lc.get('statistical', 0)} 项")
         layer_info.append(f"深度扫描: {lc.get('deep', 0)} 项")
         report.warnings.insert(0, " | ".join(layer_info))
-
-    if not ngram_model or not ngram_model.get("unigram"):
-        report.warnings.append("专利领域 n-gram 模型未加载, Layer 2 (统计) 精度受限")
 
     return report
 
 
 def _guess_title(patent) -> str:
-    """尝试从专利中提取标题。"""
     for sec_id in ("abstract", "description", "claims"):
         text = patent.get(sec_id)
         if text:

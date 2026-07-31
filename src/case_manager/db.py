@@ -20,7 +20,7 @@ DEFAULT_TEMPLATE_ITEMS = [
     {"file_type": "revised_application_pdf", "display": "申请人对于答复的修改申请文件 PDF", "extensions": ".doc,.docx,.wps,.txt,.pdf", "required": False, "multi": False, "visible": True},
     {"file_type": "second_response", "display": "预审员二次答复 Word", "extensions": ".doc,.docx,.wps,.txt,.pdf", "required": False, "multi": False, "visible": True},
     {"file_type": "search_report", "display": "检索报告", "extensions": ".doc,.docx,.wps,.txt,.pdf", "required": False, "multi": False, "visible": True},
-    {"file_type": "comparison_files", "display": "检索得到的对比文件", "extensions": ".doc,.docx,.pdf", "required": False, "multi": True, "visible": True},
+    {"file_type": "comparison_files", "display": "检索得到的对比文件", "extensions": ".doc,.docx,.wps,.pdf", "required": False, "multi": True, "visible": True},
 ]
 
 

@@ -55,3 +55,6 @@ data/cases.db
 
 # Manual test cases (not tracked)
 manual_test_cases/
+
+# E2E UI test screenshots
+static/screenshots/

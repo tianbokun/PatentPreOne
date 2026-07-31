@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import urllib.parse
 
 from PyQt5.QtCore import QObject, pyqtSlot, QEventLoop, QByteArray
@@ -136,8 +138,65 @@ def _call_portal(kind: str, parent, title: str, options: dict = None):
 # ── Public wrappers ──────────────────────────────────────
 
 
+def _zenity_filter_args(filter_str: str) -> list[str]:
+    """把 Qt 风格过滤器（"名 (*.doc *.wps);;所有文件 (*)"）转成 zenity --file-filter 参数。"""
+    if not filter_str:
+        return []
+    args = []
+    for seg in filter_str.split(";;"):
+        seg = seg.strip()
+        lp = seg.find("(")
+        rp = seg.find(")")
+        if lp == -1 or rp == -1 or rp <= lp:
+            continue
+        label = seg[:lp].strip() or "文件"
+        globs = seg[lp + 1:rp].strip()
+        if not globs:
+            continue
+        args.append("--file-filter")
+        args.append(f"{label} {globs}")
+    if not args:
+        args += ["--file-filter", "所有文件 *"]
+    return args
+
+
+def _call_zenity(kind: str, title: str, filter_str: str = "",
+                 initial: str = "") -> list[str] | None:
+    """GTK 原生文件对话框（能看到麒麟 GVFS 挂载的 U 盘）。失败/取消返回 None。"""
+    zenity = shutil.which("zenity")
+    if not zenity:
+        return None
+    cmd = [zenity, "--file-selection", "--title", title or "选择文件"]
+    if kind == "openmulti":
+        cmd.append("--multiple")
+        cmd += ["--separator", "\n"]
+    elif kind == "dir":
+        cmd.append("--directory")
+    elif kind == "save":
+        cmd.append("--save")
+    if kind in ("open", "openmulti", "save"):
+        cmd += _zenity_filter_args(filter_str)
+    if initial:
+        cmd += ["--filename", initial]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout or ""
+    paths = [line.strip() for line in out.split("\n") if line.strip()]
+    return paths or None
+
+
 def get_existing_directory(parent, title="选择目录", initial="") -> str:
     res = _call_portal("dir", parent, title)
+    if res is not None and res:
+        p = res[0]
+        if os.path.isfile(p):
+            p = os.path.dirname(p)
+        return p
+    res = _call_zenity("dir", title, initial=initial)
     if res is not None and res:
         p = res[0]
         if os.path.isfile(p):
@@ -153,6 +212,9 @@ def get_open_file_name(parent, title="选择文件", initial="",
     res = _call_portal("open", parent, title)
     if res is not None and res:
         return res[0]
+    res = _call_zenity("open", title, filter_str=filter_str, initial=initial)
+    if res is not None and res:
+        return res[0]
     fp, _ = QFileDialog.getOpenFileName(parent, title, "", filter_str)
     return fp
 
@@ -160,6 +222,10 @@ def get_open_file_name(parent, title="选择文件", initial="",
 def get_open_file_names(parent, title="选择文件", initial="",
                         filter_str="所有文件 (*)") -> list[str]:
     res = _call_portal("openmulti", parent, title)
+    if res is not None:
+        return res
+    res = _call_zenity("openmulti", title, filter_str=filter_str,
+                       initial=initial)
     if res is not None:
         return res
     fps, _ = QFileDialog.getOpenFileNames(parent, title, "", filter_str)
@@ -172,6 +238,9 @@ def get_save_file_name(parent, title="保存文件", initial="",
     if initial:
         opts["current_name"] = os.path.basename(initial)
     res = _call_portal("save", parent, title, opts)
+    if res is not None and res:
+        return res[0]
+    res = _call_zenity("save", title, filter_str=filter_str, initial=initial)
     if res is not None and res:
         return res[0]
     fp, _ = QFileDialog.getSaveFileName(parent, title, initial, filter_str)

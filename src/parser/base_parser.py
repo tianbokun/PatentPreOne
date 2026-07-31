@@ -2,6 +2,21 @@ import os
 import re
 
 
+def _is_utf8_as_cp_mojibake(text: str) -> bool:
+    """检测 UTF-8 字节被误按 cp1251/cp1252 解码产生的乱码。
+
+    catdoc 对非 OLE2 文件可能以 rc=0 返回乱码（西里尔/拉丁扩展
+    字符密集且几乎不含中文）。此类文本不可信，交给后续提取链。
+    """
+    if not text:
+        return False
+    bad = sum(
+        1 for c in text
+        if 0x0400 <= ord(c) <= 0x04FF or 0x00C0 <= ord(c) <= 0x00FF)
+    cjk = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
+    return bad > 0 and bad > cjk
+
+
 class BaseParser:
     @staticmethod
     def extract_text(filepath: str, ext: str) -> str:
@@ -9,7 +24,7 @@ class BaseParser:
             return BaseParser._extract_pdf(filepath)
         elif ext == ".docx":
             return BaseParser._extract_docx(filepath)
-        elif ext == ".doc":
+        elif ext == ".doc" or ext == ".wps":
             return BaseParser._extract_doc(filepath)
         elif ext == ".txt":
             return BaseParser._extract_txt(filepath)
@@ -47,7 +62,9 @@ class BaseParser:
                 capture_output=True, text=True, timeout=30,
             )
             if r.returncode == 0 and r.stdout.strip():
-                return r.stdout.replace('\r\n', '\n').replace('\r', '\n')
+                out = r.stdout.replace('\r\n', '\n').replace('\r', '\n')
+                if not _is_utf8_as_cp_mojibake(out):
+                    return out
         except Exception:
             pass
 
@@ -59,7 +76,9 @@ class BaseParser:
                 capture_output=True, text=True, timeout=30,
             )
             if r.returncode == 0 and r.stdout.strip():
-                return r.stdout.replace('\r\n', '\n').replace('\r', '\n')
+                out = r.stdout.replace('\r\n', '\n').replace('\r', '\n')
+                if not _is_utf8_as_cp_mojibake(out):
+                    return out
         except Exception:
             pass
 
@@ -97,30 +116,39 @@ class BaseParser:
         import chardet
         with open(filepath, "rb") as f:
             raw = f.read()
-        printable = re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", b"", raw)
+        # 只剔除无害控制字节：保留 \n 与 UTF-8 多字节序列的续字节(0x80-0xBF)
+        printable = re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", b"", raw)
         detected = chardet.detect(printable)
         priority = [detected.get("encoding"), "gbk", "gb18030", "utf-8", "latin-1"]
         seen = set()
-        best_text, best_repl = "", float("inf")
+        best_text, best_score = "", -1.0
         for enc in priority:
             if not enc or enc in seen:
                 continue
             seen.add(enc)
             try:
                 text = printable.decode(enc, errors="replace")
-                text = re.sub(r"\s+", " ", text).strip()
+                text = text.replace('\r\n', '\n').replace('\r', '\n')
+                text = re.sub(r"[ \t\f\v]+", " ", text)
+                text = re.sub(r"\n{3,}", "\n\n", text).strip()
                 repl = text.count("\ufffd")
-                if repl < best_repl and len(text) > 50:
-                    best_text, best_repl = text, repl
+                if len(text) < 10:
+                    continue
+                cjk = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
+                # 私用区字符(Gb18030 错解 UTF-8 的特征)重罚
+                pua = sum(1 for c in text if 0xE000 <= ord(c) <= 0xF8FF)
+                score = cjk - 2 * repl - 10 * pua
+                if score > best_score:
+                    best_score, best_text = score, text
             except Exception:
                 pass
         if best_text:
             cjk = sum(1 for c in best_text if '\u4e00' <= c <= '\u9fff')
             if cjk / max(len(best_text), 1) > 0.01:
-                return best_text.replace('\r\n', '\n').replace('\r', '\n')
+                return best_text
 
         raise ValueError(
-            f"无法提取 .doc 文件内容: {os.path.basename(filepath)}。"
+            f"无法提取 .doc/.wps 文件内容: {os.path.basename(filepath)}。"
             f"请安装 antiword (apt install antiword) 或将文件另存为 .docx。"
         )
 

@@ -24,6 +24,7 @@ class MainWindow(QMainWindow):
         from qt.tabs.report import ReportTab
         from qt.tabs.help import HelpTab
         from qt.tabs.quick_compare import QuickCompareTab
+        from qt.tabs.consistency import ConsistencyTab
         from qt.tabs.formality import FormalityTab
         from qt.tabs.chat import ChatTab
         self.tab_case_manager = CaseManagerTab(self)
@@ -33,6 +34,7 @@ class MainWindow(QMainWindow):
         self.tab_report = ReportTab(self)
         self.tab_help = HelpTab(self)
         self.tab_quick_compare = QuickCompareTab(self)
+        self.tab_consistency = ConsistencyTab(self)
         self.tab_formality = FormalityTab(self)
         self.tab_chat = ChatTab(self)
         self.tab_widget.addTab(self.tab_case_manager, "📋 预审案件")
@@ -42,6 +44,7 @@ class MainWindow(QMainWindow):
         self.tab_widget.addTab(self.tab_report, "📊 审查报告")
         self.tab_widget.addTab(self.tab_help, "📖 使用帮助")
         self.tab_widget.addTab(self.tab_quick_compare, "⚡ 快速比对")
+        self.tab_widget.addTab(self.tab_consistency, "🔁 一致性检查")
         self.tab_widget.addTab(self.tab_formality, "🔍 形式检查")
         self.tab_widget.addTab(self.tab_chat, "💬 AI 对话")
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
@@ -58,7 +61,9 @@ class MainWindow(QMainWindow):
         elif index == 6:
             self.tab_quick_compare.refresh_all()
         elif index == 7:
-            self.tab_formality.refresh_all()
+            self.tab_consistency.refresh_all()
         elif index == 8:
+            self.tab_formality.refresh_all()
+        elif index == 9:
             self.tab_chat.refresh_all()
         self.status_bar.showMessage(f"Tab {index + 1}")

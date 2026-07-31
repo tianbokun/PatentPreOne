@@ -276,12 +276,14 @@ class CaseManagerTab(QWidget):
             required = item.get("required", ft in REQUIRED_TYPES)
             multi = item.get("multi", ft in MULTI_FILE_TYPES)
             self._file_type_display[ft] = label
+            extensions = item.get("extensions", "")
             if multi:
-                row = MultiFileRow(ft, label)
+                row = MultiFileRow(ft, label, extensions=extensions)
                 row.files_changed.connect(self._on_multi_file_changed)
                 row.list_requested.connect(self._show_multi_preview)
             else:
-                row = FileRow(ft, label, required=required)
+                row = FileRow(ft, label, required=required,
+                              extensions=extensions)
                 row.file_selected.connect(self._on_file_selected)
                 row.file_removed.connect(self._on_file_removed)
                 row.preview_requested.connect(self._on_preview)

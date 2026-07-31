@@ -261,13 +261,6 @@ class HasTypoRule(FormalityRule):
     title = "含有错别字"
     severity = "warning"
 
-    COMMON_TYPOS = {
-        "权利要术": "权利要求",
-        "实施实例": "实施例",
-        "实施列": "实施例",
-        "实施方法例": "实施例",
-    }
-
     def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
         _page = self._sec_page(patent, "description")
         desc = patent.get("description") or ""
@@ -276,15 +269,6 @@ class HasTypoRule(FormalityRule):
         combined = desc + "\n" + claims + "\n" + abstract
         issues = []
         matched = ""
-
-        for wrong, correct in self.COMMON_TYPOS.items():
-            if wrong == correct:
-                continue
-            count = len(re.findall(re.escape(wrong), combined))
-            if count > 0:
-                issues.append(f"「{wrong}」出现{count}次（应为「{correct}」）")
-                if not matched:
-                    matched = wrong
 
         suspicious = re.findall(r'[^\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\u0020-\u007e\u2010-\u206f\u00a0-\u00ff\d\[\]\s]', combined)
         if suspicious:
@@ -297,12 +281,12 @@ class HasTypoRule(FormalityRule):
         if issues:
             return self.failed(
                 detail="；".join(issues),
-                suggestion="核对并修正错别字",
+                suggestion="核对并修正可疑字符",
                 location="说明书 / 权利要求书",
                 page=_page,
                 matched_text=matched,
             )
-        return self.passed("未发现明显错别字")
+        return self.passed("未发现明显异常字符")
 
 
 def _extract_first_title(text: str) -> str:
@@ -370,6 +354,67 @@ def _find_duplicate_descriptions(text: str) -> str:
     return dupes[0] if dupes else ""
 
 
+class SubjectMatterInTitleRule(FormalityRule):
+    rule_id = "DESC-11"
+    title = "发明名称未包含权利要求书保护的客体"
+    severity = "error"
+
+    def check(self, patent: PatentApplication, request: RequestForm) -> CheckResult:
+        _page = self._sec_page(patent, "description")
+        claims = patent.get("claims")
+        if not claims:
+            return self.passed("未提取到权利要求书")
+
+        req_title = request.invention_title
+        if not req_title:
+            req_title = _extract_first_title(patent.get("description") or "")
+        if not req_title:
+            return self.passed("未提取到发明名称，跳过检查")
+
+        subjects = set()
+        claim_nums = []
+        for m in re.finditer(r'(\d+)[.、．]\s*(一种[^\n，。；]{2,50})', claims):
+            num = int(m.group(1))
+            subject = m.group(2).strip()
+            subjects.add(subject)
+            claim_nums.append((num, subject))
+
+        INVENTIVE_SUBJECT_TYPES = {
+            "方法", "系统", "装置", "设备", "介质", "产品", "程序",
+            "模块", "电路", "芯片", "组合物", "化合物", "传感器",
+            "模型", "结构", "组件", "终端", "服务器", "网络",
+        }
+
+        uncovered = []
+        for num, subject in sorted(claim_nums):
+            tail_word = ""
+            for candidate in sorted(INVENTIVE_SUBJECT_TYPES, key=len, reverse=True):
+                if subject.endswith(candidate):
+                    tail_word = candidate
+                    break
+            if not tail_word:
+                continue
+            if tail_word not in req_title:
+                uncovered.append((num, subject, tail_word))
+
+        if uncovered:
+            details = []
+            for num, subject, tail in uncovered:
+                details.append(
+                    f"权利要求{num}保护「{subject}」，"
+                    f"但发明名称「{req_title}」未包含该客体类别「{tail}」"
+                )
+            first_subject = uncovered[0][1]
+            return self.failed(
+                detail="；".join(details),
+                suggestion="在发明名称中补充权利要求所保护客体的类别名称",
+                location="说明书首页 - 发明名称",
+                page=_page,
+                matched_text=first_subject,
+            )
+        return self.passed("发明名称已覆盖权利要求保护的全部客体类别")
+
+
 DESCRIPTION_RULES = [
     TitleConsistencyRule(),
     MissingDrawingDescriptionRule(),
@@ -381,4 +426,5 @@ DESCRIPTION_RULES = [
     ContainsIllustrationImageRule(),
     DrawingDescriptionMismatchRule(),
     HasTypoRule(),
+    SubjectMatterInTitleRule(),
 ]

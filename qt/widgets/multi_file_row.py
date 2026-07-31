@@ -7,15 +7,18 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, pyqtSignal
 
 from qt.file_dialogs import get_open_file_names
+from qt.widgets.file_row import build_file_filter
 
 
 class MultiFileRow(QWidget):
     files_changed = pyqtSignal(str)
     list_requested = pyqtSignal(str)
 
-    def __init__(self, file_type: str, label: str, parent=None):
+    def __init__(self, file_type: str, label: str, extensions: str = "",
+                 parent=None):
         super().__init__(parent)
         self.file_type = file_type
+        self.extensions = extensions
         self._paths: list[str] = []
         self._file_ids: dict[str, str] = {}
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.MinimumExpanding)
@@ -54,9 +57,10 @@ class MultiFileRow(QWidget):
         self._update_count()
 
     def _select_files(self):
+        fallback = "文档/PDF (*.doc *.docx *.pdf);;所有文件 (*)"
+        filter_str = build_file_filter(self.extensions, fallback)
         paths = get_open_file_names(
-            self, f"选择 {self.label.text()}", "",
-            "文档/PDF (*.doc *.docx *.pdf);;所有文件 (*)",
+            self, f"选择 {self.label.text()}", "", filter_str,
         )
         if not paths:
             return

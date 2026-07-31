@@ -11,6 +11,20 @@ from PyQt5.QtCore import QUrl
 from qt.file_dialogs import get_open_file_name
 
 
+def build_file_filter(extensions: str, fallback: str) -> str:
+    """由模板扩展名字符串（如 ".doc,.docx,.wps,.pdf"）生成文件对话框过滤器。"""
+    if not extensions:
+        return fallback
+    patterns = []
+    for part in extensions.replace("；", ",").split(","):
+        ext = part.strip().lstrip(".")
+        if ext:
+            patterns.append(f"*.{ext}")
+    if not patterns:
+        return fallback
+    return f"文档文件 ({' '.join(patterns)});;所有文件 (*)"
+
+
 class FileRow(QWidget):
     file_selected = pyqtSignal(str, str)
     file_removed = pyqtSignal(str)
@@ -27,9 +41,11 @@ class FileRow(QWidget):
         "comparison_files": "文档/PDF (*.doc *.docx *.pdf)",
     }
 
-    def __init__(self, file_type: str, label: str, required: bool = False, parent=None):
+    def __init__(self, file_type: str, label: str, required: bool = False,
+                 extensions: str = "", parent=None):
         super().__init__(parent)
         self.file_type = file_type
+        self.extensions = extensions
         self.file_path = ""
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
@@ -72,7 +88,9 @@ class FileRow(QWidget):
         layout.addWidget(self.clear_btn)
 
     def _select_file(self):
-        filter_str = self._EXT_FILTERS.get(self.file_type, "所有文件 (*)")
+        filter_str = self._EXT_FILTERS.get(
+            self.file_type,
+            build_file_filter(self.extensions, "所有文件 (*)"))
         path = get_open_file_name(
             self, f"选择 {self.label.text()}", "", filter_str
         )

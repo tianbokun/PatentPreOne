@@ -5,7 +5,7 @@ from typing import Optional
 
 from src.parser.base_parser import BaseParser
 
-_WORD_EXTENSIONS = {".doc", ".docx"}
+_WORD_EXTENSIONS = {".doc", ".docx", ".wps"}
 
 
 def preview_doc(file_path: str) -> Optional[str]:
@@ -15,8 +15,8 @@ def preview_doc(file_path: str) -> Optional[str]:
     ext = os.path.splitext(file_path)[1].lower()
     if ext == ".docx":
         return _preview_docx(file_path)
-    elif ext == ".doc":
-        return _preview_doc(file_path)
+    elif ext in (".doc", ".wps"):
+        return _preview_doc(file_path, ext)
     else:
         return f"<p style='color:red'>不支持的 Word 格式: {ext}</p>"
 
@@ -36,9 +36,9 @@ def _preview_docx(file_path: str) -> str:
         return f"<p style='color:red'>预览出错: {e}</p>"
 
 
-def _preview_doc(file_path: str) -> str:
+def _preview_doc(file_path: str, ext: str = ".doc") -> str:
     try:
-        text = BaseParser.extract_text(file_path, ".doc")
+        text = BaseParser.extract_text(file_path, ext)
         if not text.strip():
             return "<p><em>（文档为空）</em></p>"
         escaped = (
@@ -48,7 +48,7 @@ def _preview_doc(file_path: str) -> str:
         )
         return f'<pre style="white-space:pre-wrap;word-wrap:break-word;max-height:600px;overflow-y:auto;padding:12px;background:#f5f5f5;border:1px solid #ddd;border-radius:4px;font-size:14px">{escaped}</pre>'
     except Exception as e:
-        return f"<p style='color:red'>预览 .doc 出错: {e}</p>"
+        return f"<p style='color:red'>预览 {ext} 出错: {e}</p>"
 
 
 def preview_pdf(file_path: str) -> str:

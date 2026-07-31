@@ -73,6 +73,57 @@ find /home/user/公共的/dutianbo/PatentPreOne -type d -name __pycache__ -exec 
 - `.env` - API keys (placeholder "xxx")
 - `ecosystem.config.js` - PM2 config with direct llama-server arguments and `LD_LIBRARY_PATH` in `env` (change `-m` arg to switch model)
 
+## PDF Annotation Dev Tool (`qt/annotation_tool/`)
+- Standalone PyQt5 tool for creating training data by annotating PDF regions
+- Independent from production Gradio app; no changes to `app.py` or `main_window.py`
+- DB table `pdf_annotations` in `data/cases.db` (centralized, shared with Gradio's `annotations` table)
+- Issue types reuse `ISSUE_TYPE_GROUPS` from `src/annotation/db.py`
+
+### Launch
+```bash
+cd /home/user/公共的/dutianbo/PatentPreOne && PYTHONPATH=. python3 qt/annotation_tool/main.py
+```
+
+### New Rules & Engines
+- **DESC-11** (`src/formality/rules/description.py: SubjectMatterInTitleRule`): 检查发明名称是否覆盖权利要求保护的客体类别（方法/系统/设备/介质...）。对 `递交合并文档.pdf` 能检出"设备"未在名称中。
+- **48 issue types** (原47，新增`发明名称未包含权利要求书保护的客体`)：`src/annotation/db.py`
+- **Proofreading engine** (`src/proofreading/engine.py`): 4 layers (rule → statistical → MacBERT → LLM). MacBERT (`--csc`) 和 LLM (`--llm`) 默认关闭，因 CPU 推理较慢。LLM 不可用时静默降级。
+- **MacBERT**(`src/proofreading/deep.py`): 通过 hf-mirror.com 缓存 `shibing624/macbert4csc-base-chinese` (~389MB)。PyCorrector MacBertCorrector 封装，懒加载，缺模型返回空结果。支持等长错字检测（不支待漏字/变长错误）。
+- **LLM 校对**(`src/proofreading/csc_llm.py`): 调本地 `http://127.0.0.1:8000/v1/chat/completions`, 15s 超时，不可用时返回空结果。
+- **DESC-10** `HasTypoRule` 已移除固定词典，仅保留可疑字符检测。错别字检测由 proofreading 引擎承担。
+
+### Batch Eval Tool (`src/annotation/eval.py`)
+```bash
+# 最小可用版: 只跑 formality + proofreading rule/statistical (快)
+cd /home/user/公共的/dutianbo/PatentPreOne && PYTHONPATH=. python -m src.annotation.eval
+
+# 启用 MacBERT 深度扫描 (较慢, ~1-2分钟/篇)
+cd /home/user/公共的/dutianbo/PatentPreOne && PYTHONPATH=. python -m src.annotation.eval --csc
+
+# 启用 LLM 深度校对 (需 LLM 服务)
+cd /home/user/公共的/dutianbo/PatentPreOne && PYTHONPATH=. python -m src.annotation.eval --llm
+```
+输出每个 PDF 的标注 vs 检出命中/漏报清单+汇总覆盖率。
+
+### Tests
+```bash
+cd /home/user/公共的/dutianbo/PatentPreOne && PYTHONPATH=. ~/miniconda3/envs/swift/bin/python -m pytest tests/test_pdf_annotation.py -v
+```
+
+### Notes
+- Requires Python 3.10+ (`swift` conda env) for `list[dict]` type hint syntax
+- The DB table `pdf_annotations` coexists independently with Gradio's `annotations` table in `data/cases.db`
+- Image clips (for image-only selections) stored in `data/ann_clips/`
+- MacBERT model downloads via `HF_ENDPOINT=https://hf-mirror.com` (HF blocked in China)
+
+### Workflow
+1. Open a PDF → page renders via fitz
+2. Drag a rectangle on the page → text in that rect is extracted (if any)
+3. Select issue type from dropdown (reuses 48-type taxonomy from Gradio)
+4. Save → annotation stored in `pdf_annotations` table
+5. Left panel lists all annotations for current PDF → delete / export per PDF
+6. Run `python -m src.annotation.eval` to check formality coverage
+
 ## Important Notes
 - **.doc file parsing**: Uses olefile to extract WordDocument stream as UTF-16LE, then finds CJK-rich blocks (>=20% CJK ratio). No antiword/catdoc needed.
 - **drawings.doc**: Binary-only file with no text. Will raise ValueError which is caught gracefully by the app.

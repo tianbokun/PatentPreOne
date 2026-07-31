@@ -27,7 +27,7 @@ SUPPORTED_EXTENSIONS = {
     "revised_application_pdf": (".doc", ".docx", ".wps", ".txt", ".pdf"),
     "second_response": (".doc", ".docx", ".wps", ".txt", ".pdf"),
     "search_report": (".doc", ".docx", ".wps", ".txt", ".pdf"),
-    "comparison_files": (".doc", ".docx", ".pdf"),
+    "comparison_files": (".doc", ".docx", ".wps", ".pdf"),
 }
 
 
