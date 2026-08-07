@@ -18,6 +18,41 @@ def _is_utf8_as_cp_mojibake(text: str) -> bool:
     return bad > 0 and bad > cjk
 
 
+def _remove_isolated_cjk(text: str, window: int = 3) -> str:
+    """删除两侧为空格、且两侧邻近都没有标记字符的孤立 CJK 字符。
+
+    内嵌二进制（图片/OLE）的字节解码后常产生被空格隔开的孤立 CJK 字符
+    （如 "佨 佨 开 摧"）。真实混合中英文正文里的单 CJK 连词两侧通常
+    紧邻标记字符（ASCII 数字/符号或中文标点），如 "20% 且 (R3" 的 "且"、
+    "，且 R3" 的 "且"，需要保留。因此仅当孤立 CJK 两侧 window 内都有
+    标记字符时才保留，否则按内嵌二进制残余剔除。标记字符指非空格、
+    非换行、非 CJK 字（\u4e00-\u9fff）的字符。
+    """
+    chars = list(text)
+    n = len(chars)
+
+    def has_marker(j_range) -> bool:
+        for j in j_range:
+            cj = chars[j]
+            if cj not in ' \n\t' and not ('\u4e00' <= cj <= '\u9fff'):
+                return True
+        return False
+
+    keep = [True] * n
+    for i, c in enumerate(chars):
+        if not ('\u4e00' <= c <= '\u9fff'):
+            continue
+        if i > 0 and chars[i - 1] != ' ':
+            continue
+        if i + 1 < n and chars[i + 1] != ' ':
+            continue
+        left_ok = has_marker(range(max(0, i - window), i))
+        right_ok = has_marker(range(i + 1, min(n, i + window + 1)))
+        if not (left_ok and right_ok):
+            keep[i] = False
+    return ''.join(c for c, k in zip(chars, keep) if k)
+
+
 def _sanitize_doc_text(text: str) -> str:
     """清洗 catdoc 等外部工具的输出。
 
@@ -95,7 +130,9 @@ class BaseParser:
         # 天城文、泰米尔文、埃塞俄比亚文、私用区等）或孤立的生僻 CJK 字符（被空格
         # 隔开），而真实正文是连续的中文/英文。据此做两层清洗：
         #   1) 字符过滤：只保留 CJK/ASCII/常用中文标点，其余替换为空格；
-        #   2) 孤立 CJK 剔除：删除两侧为空格的单 CJK 字符（内嵌二进制残余）。
+        #   2) 孤立 CJK 剔除：删除两侧为空格、且两侧邻近均无标记字符的孤立
+        #      CJK 字符（内嵌二进制残余，如 "佨 佨 开 摧"），保留两侧有标记
+        #      字符的合法单字连词（如 "20% 且 (R3" 中的 "且"）。
         # 注意：该路径是 Windows exe（无 antiword/catdoc）的唯一提取途径，
         # 故优先于 catdoc，保证各平台提取结果一致。
         try:
@@ -128,7 +165,7 @@ class BaseParser:
                         text = ''.join(chars)
                         text = text.replace('\x00', '').replace('\r', '\n')
                         text = re.sub(r'[ \t]+', ' ', text)
-                        text = re.sub(r'(?<= )[\u4e00-\u9fff](?= )', '', text)
+                        text = _remove_isolated_cjk(text)
                         text = re.sub(r'[ \t]+', ' ', text)
                         text = re.sub(r' *\n *', '\n', text)
                         text = re.sub(r'\n{3,}', '\n\n', text).strip()
