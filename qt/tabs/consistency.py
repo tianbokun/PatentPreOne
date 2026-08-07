@@ -7,11 +7,12 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QLabel,
     QPushButton, QLineEdit, QGroupBox, QMessageBox, QTextBrowser,
-    QCheckBox,
+    QCheckBox, QSpinBox,
 )
 
 from qt.file_dialogs import get_open_file_name
 from src.consistency.engine import run_consistency_check
+from src.consistency.diffview import render_inline_html
 from qt.workers.base_worker import SyncWorker
 
 _FILE_FILTER = "文档文件 (*.doc *.docx *.txt *.pdf *.wps);;所有文件 (*)"
@@ -66,12 +67,22 @@ class ConsistencyTab(QWidget):
         self._cb_punct.setChecked(True)
         self._cb_paranum = QCheckBox("忽略段落编号差异")
         self._cb_paranum.setChecked(True)
+        layout.addWidget(self._cb_punct)
+        layout.addWidget(self._cb_paranum)
+        layout.addWidget(QLabel("上下文±"))
+        self._sp_ctx = QSpinBox()
+        self._sp_ctx.setRange(0, 10)
+        self._sp_ctx.setValue(3)
+        self._sp_ctx.setToolTip("每个差异点周围显示的未变更段落数")
+        layout.addWidget(self._sp_ctx)
+        layout.addWidget(QLabel("段"))
+        self._cb_simple = QCheckBox("简化视图")
+        self._cb_simple.setToolTip("勾选后按旧版整块红/绿显示差异片段")
+        layout.addWidget(self._cb_simple)
         self._run_btn = QPushButton("▶ 开始比对")
         self._run_btn.setMinimumWidth(140)
         self._status = QLabel("等待开始...")
         self._status.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        layout.addWidget(self._cb_punct)
-        layout.addWidget(self._cb_paranum)
         layout.addWidget(self._run_btn)
         layout.addWidget(self._status, 1)
         cl.addWidget(g)
@@ -129,6 +140,11 @@ class ConsistencyTab(QWidget):
         return html.escape(text).replace("\n", "<br>")
 
     def _render(self, report):
+        if self._cb_simple.isChecked():
+            return self._render_simple(report)
+        return render_inline_html(report, context=self._sp_ctx.value())
+
+    def _render_simple(self, report):
         parts = ["<h3>一致性检查结果</h3>"]
         if report.all_same:
             parts.append('<p><b style="color:#1a7f37">✔ 三个章节完全一致</b></p>')

@@ -299,3 +299,65 @@ class TestWpsDispatch:
             text = BaseParser.extract_text(p, ".wps")
             assert "说明书摘要" in text
             assert "[0001]" in text
+
+
+class TestDiffView:
+
+    def test_same_report_shows_all_same(self):
+        from src.consistency.diffview import render_inline_html
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "a.txt")
+            b = os.path.join(tmp, "b.txt")
+            with open(a, "w", encoding="utf-8") as f:
+                f.write(DOC)
+            with open(b, "w", encoding="utf-8") as f:
+                f.write(DOC)
+            report = run_consistency_check(a, b)
+            html_out = render_inline_html(report)
+            assert "完全一致" in html_out
+
+    def test_delete_rendered_as_del_span(self):
+        from src.consistency.diffview import render_inline_html
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "a.txt")
+            b = os.path.join(tmp, "b.txt")
+            with open(a, "w", encoding="utf-8") as f:
+                f.write(DOC)
+            with open(b, "w", encoding="utf-8") as f:
+                f.write(DOC.replace("包括壳体。", "包括壳体和传感器。"))
+            report = run_consistency_check(a, b)
+            html_out = render_inline_html(report)
+            assert "line-through" in html_out  # del style
+            assert "underline" in html_out     # ins style
+
+    def test_context_control(self):
+        from src.consistency.diffview import render_inline_html
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "a.txt")
+            b = os.path.join(tmp, "b.txt")
+            with open(a, "w", encoding="utf-8") as f:
+                f.write(DOC)
+            with open(b, "w", encoding="utf-8") as f:
+                f.write(DOC.replace("包括壳体。", "包括壳体和传感器。"))
+            report = run_consistency_check(a, b)
+            small = render_inline_html(report, context=0)
+            large = render_inline_html(report, context=5)
+            # 无上下文时未变更段落折叠为省略号，有上下文时原文呈现
+            assert "… 省略" in small
+            assert "… 省略" not in large
+            assert "还包括传感器" in large
+
+    def test_html_escaped(self):
+        from src.consistency.diffview import render_inline_html
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "a.txt")
+            b = os.path.join(tmp, "b.txt")
+            with open(a, "w", encoding="utf-8") as f:
+                f.write(DOC)
+            with open(b, "w", encoding="utf-8") as f:
+                f.write(DOC.replace("包括壳体。", "包括 <b>壳体</b> 和传感器。"))
+            report = run_consistency_check(a, b)
+            html_out = render_inline_html(report)
+            # 用户文本中的标签字符必须被转义，不能作为 HTML 注入
+            assert "<b>壳体" not in html_out
+            assert "&lt;b&gt;" in html_out
