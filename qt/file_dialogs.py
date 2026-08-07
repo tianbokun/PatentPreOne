@@ -7,9 +7,17 @@ import urllib.parse
 
 from PyQt5.QtCore import QObject, pyqtSlot, QEventLoop, QByteArray
 from PyQt5.QtWidgets import QFileDialog
-from PyQt5.QtDBus import (
-    QDBusInterface, QDBusConnection, QDBusMessage, QDBusArgument,
-)
+
+try:
+    from PyQt5.QtDBus import (
+        QDBusInterface, QDBusConnection, QDBusMessage, QDBusArgument,
+    )
+    _HAS_DBUS = True
+except ImportError:
+    # Windows 无 QtDBus 模块；portal 不可用时自动降级
+    _HAS_DBUS = False
+    QDBusMessage = object
+    QDBusArgument = object
 
 PORTAL = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -84,6 +92,8 @@ class _PortalChooser(QObject):
 
 
 def _call_portal(kind: str, parent, title: str, options: dict = None):
+    if not _HAS_DBUS:
+        return None
     bus = QDBusConnection.sessionBus()
     if not bus.isConnected():
         return None
@@ -132,7 +142,7 @@ def _call_portal(kind: str, parent, title: str, options: dict = None):
             "Response", chooser._on_response,
         )
 
-    return chooser._result if chooser._result else None
+    return chooser._result
 
 
 # ── Public wrappers ──────────────────────────────────────
@@ -162,7 +172,7 @@ def _zenity_filter_args(filter_str: str) -> list[str]:
 
 def _call_zenity(kind: str, title: str, filter_str: str = "",
                  initial: str = "") -> list[str] | None:
-    """GTK 原生文件对话框（能看到麒麟 GVFS 挂载的 U 盘）。失败/取消返回 None。"""
+    """GTK 原生文件对话框（能看到麒麟 GVFS 挂载的 U 盘）。失败返回 None，取消返回 []。"""
     zenity = shutil.which("zenity")
     if not zenity:
         return None
@@ -183,39 +193,51 @@ def _call_zenity(kind: str, title: str, filter_str: str = "",
     except Exception:
         return None
     if proc.returncode != 0:
-        return None
+        return []
     out = proc.stdout or ""
     paths = [line.strip() for line in out.split("\n") if line.strip()]
-    return paths or None
+    return paths or []
+
+
+def _dlg_options():
+    if _HAS_DBUS:
+        return QFileDialog.DontUseNativeDialog
+    return QFileDialog.Options()
 
 
 def get_existing_directory(parent, title="选择目录", initial="") -> str:
     res = _call_portal("dir", parent, title)
-    if res is not None and res:
+    if res is not None:
+        if not res:
+            return ""
         p = res[0]
         if os.path.isfile(p):
             p = os.path.dirname(p)
         return p
     res = _call_zenity("dir", title, initial=initial)
-    if res is not None and res:
+    if res is not None:
+        if not res:
+            return ""
         p = res[0]
         if os.path.isfile(p):
             p = os.path.dirname(p)
         return p
+    opts = _dlg_options() | QFileDialog.ShowDirsOnly
     return QFileDialog.getExistingDirectory(
-        parent, title, initial or "", QFileDialog.ShowDirsOnly,
+        parent, title, initial or "", opts,
     )
 
 
 def get_open_file_name(parent, title="选择文件", initial="",
                        filter_str="所有文件 (*)") -> str:
     res = _call_portal("open", parent, title)
-    if res is not None and res:
-        return res[0]
+    if res is not None:
+        return res[0] if res else ""
     res = _call_zenity("open", title, filter_str=filter_str, initial=initial)
-    if res is not None and res:
-        return res[0]
-    fp, _ = QFileDialog.getOpenFileName(parent, title, "", filter_str)
+    if res is not None:
+        return res[0] if res else ""
+    opts = _dlg_options()
+    fp, _ = QFileDialog.getOpenFileName(parent, title, "", filter_str, options=opts)
     return fp
 
 
@@ -228,7 +250,9 @@ def get_open_file_names(parent, title="选择文件", initial="",
                        initial=initial)
     if res is not None:
         return res
-    fps, _ = QFileDialog.getOpenFileNames(parent, title, "", filter_str)
+    opts = _dlg_options()
+    fps, _ = QFileDialog.getOpenFileNames(parent, title, "", filter_str,
+                                           options=opts)
     return fps
 
 
@@ -238,10 +262,12 @@ def get_save_file_name(parent, title="保存文件", initial="",
     if initial:
         opts["current_name"] = os.path.basename(initial)
     res = _call_portal("save", parent, title, opts)
-    if res is not None and res:
-        return res[0]
+    if res is not None:
+        return res[0] if res else ""
     res = _call_zenity("save", title, filter_str=filter_str, initial=initial)
-    if res is not None and res:
-        return res[0]
-    fp, _ = QFileDialog.getSaveFileName(parent, title, initial, filter_str)
+    if res is not None:
+        return res[0] if res else ""
+    dlg_opts = _dlg_options()
+    fp, _ = QFileDialog.getSaveFileName(parent, title, initial,
+                                                 filter_str, options=dlg_opts)
     return fp
