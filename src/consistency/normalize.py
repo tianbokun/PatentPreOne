@@ -54,4 +54,18 @@ def normalize(text: str, normalize_punct: bool = True,
         norm_chars.append(c)
         index_map.append(idx)
 
+    # 删除 CJK 字符之间的空格（.doc 提取折行伪影，如 "窗\n口" → "窗 口"）。
+    # CJK 字符间不使用空格，故相邻全为汉字时该空格必为折行伪影。
+    i = 0
+    while i < len(norm_chars):
+        if norm_chars[i] == " ":
+            prev_cjk = i > 0 and "\u4e00" <= norm_chars[i - 1] <= "\u9fff"
+            next_cjk = (i + 1 < len(norm_chars) and
+                        "\u4e00" <= norm_chars[i + 1] <= "\u9fff")
+            if prev_cjk and next_cjk:
+                norm_chars.pop(i)
+                index_map.pop(i)
+                continue
+        i += 1
+
     return "".join(norm_chars), index_map

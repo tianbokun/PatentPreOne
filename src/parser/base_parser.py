@@ -1,5 +1,6 @@
 import os
 import re
+import struct
 
 
 def _is_utf8_as_cp_mojibake(text: str) -> bool:
@@ -15,6 +16,27 @@ def _is_utf8_as_cp_mojibake(text: str) -> bool:
         if 0x0400 <= ord(c) <= 0x04FF or 0x00C0 <= ord(c) <= 0x00FF)
     cjk = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
     return bad > 0 and bad > cjk
+
+
+def _sanitize_doc_text(text: str) -> str:
+    """清洗 catdoc 等外部工具的输出。
+
+    删除西里尔/拉丁扩展乱码字符（catdoc 对 .doc 二进制数据的误译），
+    并丢弃无中文的乱码行（如 "я·ѓЦS(u7b;NВ‰" 整行）。
+    """
+    text = ''.join(
+        c for c in text
+        if not (0x0400 <= ord(c) <= 0x04FF or 0x00C0 <= ord(c) <= 0x00FF))
+    lines = []
+    for ln in text.split('\n'):
+        s = ln.strip()
+        if not s:
+            lines.append('')
+            continue
+        cjk = sum(1 for c in s if '\u4e00' <= c <= '\u9fff')
+        if cjk or len(s) <= 3:
+            lines.append(ln)
+    return '\n'.join(lines)
 
 
 class BaseParser:
@@ -52,8 +74,6 @@ class BaseParser:
 
     @staticmethod
     def _extract_doc(filepath: str) -> str:
-        pieces = []
-
         # Try antiword (command-line tool, best quality)
         try:
             import subprocess
@@ -68,7 +88,57 @@ class BaseParser:
         except Exception:
             pass
 
-        # Try catdoc
+        # olefile-based extraction.
+        # WordDocument 流中正文从 FIB 头 fcMin 偏移开始、到 fcMac 结束（Word 97-2003
+        # .doc 的固定布局）。直接按该字节区间解码 UTF-16LE 得到完整正文。区间内仍可能
+        # 混入内嵌对象（图片/OLE）的二进制数据，其字节解码后多为异体文字（阿拉伯文、
+        # 天城文、泰米尔文、埃塞俄比亚文、私用区等）或孤立的生僻 CJK 字符（被空格
+        # 隔开），而真实正文是连续的中文/英文。据此做两层清洗：
+        #   1) 字符过滤：只保留 CJK/ASCII/常用中文标点，其余替换为空格；
+        #   2) 孤立 CJK 剔除：删除两侧为空格的单 CJK 字符（内嵌二进制残余）。
+        # 注意：该路径是 Windows exe（无 antiword/catdoc）的唯一提取途径，
+        # 故优先于 catdoc，保证各平台提取结果一致。
+        try:
+            import olefile
+            ole = olefile.OleFileIO(filepath)
+            if ole.exists("WordDocument"):
+                data = ole.openstream("WordDocument").read()
+                if len(data) >= 0x20:
+                    fc_min = struct.unpack('<I', data[0x18:0x1C])[0]
+                    fc_mac = struct.unpack('<I', data[0x1C:0x20])[0]
+                    fc_mac = min(fc_mac, len(data))
+                    if 0 < fc_min < fc_mac:
+                        dec = data[fc_min:fc_mac].decode(
+                            'utf-16-le', errors='replace')
+                        chars = []
+                        for c in dec:
+                            o = ord(c)
+                            if c == '\n' or c == '\r':
+                                chars.append('\n')
+                            elif '\u4e00' <= c <= '\u9fff':
+                                chars.append(c)
+                            elif 32 <= o < 127:
+                                chars.append(c)
+                            elif (c in '，。；：？！、（）【】《》“”‘’—…·％×≈≤≥\xa0'
+                                  or c in 'μ℃±−×÷№'
+                                  or 0xFF01 <= o <= 0xFF60):
+                                chars.append(c)
+                            else:
+                                chars.append(' ')
+                        text = ''.join(chars)
+                        text = text.replace('\x00', '').replace('\r', '\n')
+                        text = re.sub(r'[ \t]+', ' ', text)
+                        text = re.sub(r'(?<= )[\u4e00-\u9fff](?= )', '', text)
+                        text = re.sub(r'[ \t]+', ' ', text)
+                        text = re.sub(r' *\n *', '\n', text)
+                        text = re.sub(r'\n{3,}', '\n\n', text).strip()
+                        if text:
+                            return text
+            ole.close()
+        except Exception:
+            pass
+
+        # Try catdoc (quality varies; used as a later fallback)
         try:
             import subprocess
             r = subprocess.run(
@@ -78,39 +148,7 @@ class BaseParser:
             if r.returncode == 0 and r.stdout.strip():
                 out = r.stdout.replace('\r\n', '\n').replace('\r', '\n')
                 if not _is_utf8_as_cp_mojibake(out):
-                    return out
-        except Exception:
-            pass
-
-        # Fallback: olefile-based UTF-16LE block extraction
-        try:
-            import olefile
-            ole = olefile.OleFileIO(filepath)
-            if ole.exists("WordDocument"):
-                data = ole.openstream("WordDocument").read()
-                decoded = data.decode('utf-16-le', errors='replace')
-                blocks = []
-                current = []
-                for ch in decoded:
-                    cp = ord(ch)
-                    valid = (0x4E00 <= cp <= 0x9FFF or 0x3000 <= cp <= 0x303F or
-                             0xFF00 <= cp <= 0xFFEF or 0x20 <= cp <= 0x7E or
-                             cp in (0x0D, 0x0A, 0x09, 0x00A0) or ch.isdigit())
-                    if valid:
-                        current.append(ch)
-                    else:
-                        if len(current) >= 20:
-                            blocks.append(''.join(current))
-                        current = []
-                if len(current) >= 20:
-                    blocks.append(''.join(current))
-                for b in blocks:
-                    cjk = sum(1 for c in b if '\u4e00' <= c <= '\u9fff')
-                    if cjk / max(len(b), 1) >= 0.2 and len(b) >= 10:
-                        pieces.append(b)
-            ole.close()
-            if pieces:
-                return "\n".join(pieces).replace('\r\n', '\n').replace('\r', '\n')
+                    return _sanitize_doc_text(out)
         except Exception:
             pass
         import chardet
@@ -119,7 +157,8 @@ class BaseParser:
         # 只剔除无害控制字节：保留 \n 与 UTF-8 多字节序列的续字节(0x80-0xBF)
         printable = re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", b"", raw)
         detected = chardet.detect(printable)
-        priority = [detected.get("encoding"), "gbk", "gb18030", "utf-8", "latin-1"]
+        priority = [detected.get("encoding"), "gbk", "gb18030", "utf-8",
+                    "latin-1"]
         seen = set()
         best_text, best_score = "", -1.0
         for enc in priority:
