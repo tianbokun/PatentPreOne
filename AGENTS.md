@@ -16,6 +16,14 @@
 
 ## Key Commands
 ```bash
+# 打包 32 位 Windows exe（唯一入口，勿用临时命令行）
+bash scripts/build_x86_exe.sh   # 产物: dist/一致性检查.exe + dist/一致性检查_x86.exe
+
+# 验证 32 位 exe（构建脚本内部已自动执行，也可单独跑）
+~/miniconda3/envs/swift/bin/python scripts/verify_exe.py \
+  ~/.wine8xp/drive_c/build_src/dist/ConsistencyCheck.exe \
+  ~/.wine8xp/drive_c/Python37/ucrt
+
 # Restart both services
 find /home/user/公共的/dutianbo/PatentPreOne -name '*.pyc' -delete 2>/dev/null
 pm2 restart patentpreone
@@ -135,3 +143,18 @@ cd /home/user/公共的/dutianbo/PatentPreOne && PYTHONPATH=. ~/miniconda3/envs/
 - **0.5B model also available**: Change `-m` path in `ecosystem.config.js` to use the 0.5B model. Would run at ~10 tok/s with the new SIMD build.
 - **Old ms-swift backend**: Still available in `swift` conda env if needed, but deprecated.
 - **KYSEC**: KylinOS security module blocks some `execvp` calls. Workaround: use system `ar`/`ranlib` for build, and `LIBRARY_PATH` for linking. Also: don't run wrapper scripts with `exec` through PM2 when `cwd` is `/tmp`; run the server binary directly in PM2 config with `LD_LIBRARY_PATH` in `env`.
+
+## 32 位 Windows exe 打包（一致性检查）
+
+**一律用脚本，禁止临时命令行**：`bash scripts/build_x86_exe.sh`。
+
+- **目标机**：Windows 7（无 GetSystemTimePreciseAsFileTime、无 api-ms-win-core-path apiset）。
+- **运行时**：wine8 WoW64 前缀 `~/.wine8xp` 里的 **Python 3.7**（`C:\Python37`，PyInstaller 5.13.2 + PyQt5 5.15.9）。
+  - 为什么 3.7：python37.dll 不导入 `api-ms-win-core-path-l1-1-0.dll`，Win7 免垫片。python39/310 都导入 path dll，Win7 无法加载（真机报“无法定位程序输入点”/“不能运行”）。
+  - 代码必须在 3.7 可跑：不得新增 3.8+ 语法（`list[str]` 注解需配 `from __future__ import annotations`，`match`、`: =`、f-string `=` 禁用）。exe 只打包 `consistency_app.py` + `qt/` + `src/`。
+- **UCRT**：打包 `C:\Python37\ucrt\*.dll`（24 个正版 Win7 UCRT）。**严禁**用 wine 自带的 `system32/ucrtbase.dll`（Win10 版，导入 GetSystemTimePreciseAsFileTime）或 mingw 垫片（`~/.wine8xp/drive_c/mingw/`，无效 PE）。
+- **验证闸门**（脚本内置，任一失败即终止）：PE 架构 0x14c；`scripts/verify_exe.py` 逐个 md5 比对 24 个 UCRT；SmokeCheck.exe 跑 smoke_test（SMOKE_OK + QI_PRESENT + total_diffs==1）；GUI 在 wine 下 offscreen 存活。
+- **wine 调用铁律**：wine 命令的 stdout 只能走**管道**（`| tee` / `$(...)` / `| cat > file`），直接重定向到文件会触发 python `init_sys_streams: WinError 6` 假死（仅 wine 环境问题，真机无影响）。
+- **rsync 铁律**：同步 `qt/`、`src/` 时**禁用 `--delete`**（会误删 build_src 里的 testdata/smoke_test/spec）。先 `rm -rf $BS/src $BS/qt` 再 `rsync -a`。
+- **testdata**：`~/.wine8xp/drive_c/build_src/testdata/{a.docx,b.docx,claims.doc,sample.wps}`（勿删；丢了可从 `~/.wine/drive_c/build_src/testdata/` 恢复）。
+- **回归单测**：`tests/test_isolated_cjk.py` 覆盖 `_remove_isolated_cjk` 的 `且` 保留/二进制乱码剔除。
