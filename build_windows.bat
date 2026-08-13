@@ -9,8 +9,7 @@ python -m pip install -r requirements-build.txt
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^
     --name 一致性检查 ^
     --collect-data docx ^
-    --exclude-module pdfplumber --exclude-module pdfminer --exclude-module fitz ^
-    --exclude-module PIL --exclude-module PyQt5.QtDBus ^
+    --exclude-module fitz --exclude-module PyQt5.QtDBus ^
     consistency_app.py
 
 echo.

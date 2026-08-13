@@ -93,19 +93,110 @@ class BaseParser:
     @staticmethod
     def _extract_pdf(filepath: str) -> str:
         import pdfplumber
-        texts = []
+        from collections import Counter
         with pdfplumber.open(filepath) as pdf:
-            for page in pdf.pages:
-                t = page.extract_text()
-                if t and t.strip():
-                    texts.append(t.strip())
+            pages = pdf.pages
+            if not pages:
+                return ""
+
+            # 收集全部文本行（跨页），用于识别页眉/页脚
+            all_lines = []  # (top, bottom, page_height, text)
+            for pg in pages:
+                h = pg.height
+                for ln in pg.extract_text_lines():
+                    t = ln["text"].strip()
+                    if t:
+                        all_lines.append((ln["top"], ln["bottom"], h, t))
+            if not all_lines:
+                return ""
+
+            # 页眉带：顶部区域内跨页重复的整行文本，且 y 坐标一致（如 "权利要求书"、
+            # "说明书"、文档标题）。正文若恰在页首重复（如权利要求正文在说明书里复述），
+            # 其 y 坐标随内容变化，不会被误认为页眉带。
+            top_region = [ln for ln in all_lines if ln[0] < 0.3 * ln[2]]
+            cnt_top = Counter(t for _, _, _, t in top_region)
+            repeated_top = {t for t, c in cnt_top.items() if c >= 2}
+            hdr_bottom = -1.0
+            if repeated_top:
+                hdr_top = min(ln[0] for ln in top_region
+                              if ln[3] in repeated_top)
+                band = [ln for ln in top_region
+                        if ln[3] in repeated_top
+                        and abs(ln[0] - hdr_top) < 2.0]
+                if band:
+                    hdr_bottom = max(ln[1] for ln in band)
+
+            # 页脚：页下端极端带的独立数字行（页码），以最靠上的一行 top 为界
+            page_nums = [
+                ln for ln in all_lines
+                if re.fullmatch(r"\d{1,4}", ln[3])
+                and (ln[0] > 0.8 * ln[2] or ln[1] > 0.92 * ln[2])
+            ]
+            footer_top = min(ln[0] for ln in page_nums) if page_nums else 1e9
+
+            texts = []
+            seen = set()
+            for pg in pages:
+                lines = []
+                for ln in pg.extract_text_lines():
+                    t = ln["text"].strip()
+                    if not t:
+                        continue
+                    if ln["top"] >= footer_top:
+                        continue  # 页脚页码带
+                    if (hdr_bottom >= 0
+                            and ln["top"] <= hdr_bottom + 0.5
+                            and t in repeated_top):
+                        if t in seen:
+                            continue  # 页眉重复文本：仅保留首个（章节标记）
+                        seen.add(t)
+                    lines.append(t)
+                if lines:
+                    texts.append("\n".join(lines))
         return "\n".join(texts)
 
     @staticmethod
     def _extract_docx(filepath: str) -> str:
         from docx import Document
-        doc = Document(filepath)
-        return "\n".join(p.text for p in doc.paragraphs)
+        try:
+            doc = Document(filepath)
+        except (ValueError, KeyError, OSError):
+            # WPS 生成的文件可能把 /word/document.xml 声明成 macroEnabled
+            # （.docm 内容类型）而非标准 docx 类型，python-docx 会拒绝；
+            # 修正 [Content_Types].xml 后内存重建再解析。
+            doc = Document(BaseParser._repair_docx_bytes(filepath))
+        text = "\n".join(p.text for p in doc.paragraphs)
+        return text.replace('\ufeff', '')
+
+    @staticmethod
+    def _repair_docx_bytes(filepath: str):
+        """把 [Content_Types].xml 中的 macroEnabled/模板主文档内容类型
+        修正为标准 docx 类型，返回重建后的内存 zip（BytesIO）。"""
+        import io
+        import zipfile
+        ct_macro = b"application/vnd.ms-word.document.macroEnabled.main+xml"
+        ct_tmpl = b"application/vnd.openxmlformats-officedocument." \
+                  b"wordprocessingml.template.main+xml"
+        ct_docx = b"application/vnd.openxmlformats-officedocument." \
+                  b"wordprocessingml.document.main+xml"
+        with zipfile.ZipFile(filepath) as src:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as out:
+                for name in src.namelist():
+                    data = src.read(name)
+                    if name == "[Content_Types].xml":
+                        data = (data.replace(ct_macro, ct_docx)
+                                .replace(ct_tmpl, ct_docx))
+                    out.writestr(name, data)
+        buf.seek(0)
+        return buf
+
+    @staticmethod
+    def repair_docx(src_path: str, dst_path: str) -> None:
+        """生成内容类型修正后的规范 .docx 副本（可被 Word/WPS 正常打开）。"""
+        buf = BaseParser._repair_docx_bytes(src_path)
+        with open(dst_path, "wb") as f:
+            f.write(buf.getvalue())
 
     @staticmethod
     def _extract_doc(filepath: str) -> str:

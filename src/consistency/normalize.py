@@ -20,7 +20,8 @@ def normalize(text: str, normalize_punct: bool = True,
     """归一化文本，返回 (norm_text, index_map)。
 
     index_map[j] = 原文中 norm_text[j] 对应的字符偏移。
-    归一化规则：空白（含换行）压缩为单个空格；可选标点统一为半角；
+    归一化规则：空白仅保留 ASCII 字母/数字之间的单个空格（英文单词分隔），
+    其余空白一律忽略；可选标点统一为半角；
     可选剔除段落编号 [0001] 与行首权利要求编号。
     """
     if not text:
@@ -35,17 +36,26 @@ def normalize(text: str, normalize_punct: bool = True,
     norm_chars: list[str] = []
     index_map: list[int] = []
     space_pending = False
+    space_off = None
     for idx, ch in enumerate(text):
         if idx in skip:
             continue
-        c = ch
-        if c.isspace():
+        if ch.isspace():
             if not space_pending:
-                norm_chars.append(" ")
-                index_map.append(idx)
+                space_off = idx
             space_pending = True
             continue
-        space_pending = False
+        if space_pending:
+            # 空格仅在两侧均为 ASCII 字母/数字时保留（英文单词分隔符）。
+            # 其余一律丢弃：CJK 与数字/英文之间的排版间距（如 PDF 的
+            # "权利要求 1 所述"）、折行伪影（"窗 口"）、布局空格。
+            prev = norm_chars[-1] if norm_chars else ""
+            if (prev and prev.isascii() and prev.isalnum()
+                    and ch.isascii() and ch.isalnum()):
+                norm_chars.append(" ")
+                index_map.append(space_off)
+            space_pending = False
+        c = ch
         if normalize_punct:
             c = _PUNCT_MAP.get(c, c)
             o = ord(c)
@@ -53,19 +63,5 @@ def normalize(text: str, normalize_punct: bool = True,
                 c = chr(o - 0xFEE0)
         norm_chars.append(c)
         index_map.append(idx)
-
-    # 删除 CJK 字符之间的空格（.doc 提取折行伪影，如 "窗\n口" → "窗 口"）。
-    # CJK 字符间不使用空格，故相邻全为汉字时该空格必为折行伪影。
-    i = 0
-    while i < len(norm_chars):
-        if norm_chars[i] == " ":
-            prev_cjk = i > 0 and "\u4e00" <= norm_chars[i - 1] <= "\u9fff"
-            next_cjk = (i + 1 < len(norm_chars) and
-                        "\u4e00" <= norm_chars[i + 1] <= "\u9fff")
-            if prev_cjk and next_cjk:
-                norm_chars.pop(i)
-                index_map.pop(i)
-                continue
-        i += 1
 
     return "".join(norm_chars), index_map

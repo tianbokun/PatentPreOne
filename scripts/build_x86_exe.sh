@@ -53,7 +53,64 @@ rsync -a --exclude '__pycache__' \
   "$PROJ/consistency_app.py" "$PROJ/qt" "$PROJ/src" "$BS/"
 [ -f "$BS/src/consistency/engine.py" ] || die "代码同步失败"
 
-log "2/6 写入 smoke_test.py 与 spec"
+log "2/6 生成中文 PDF 测试数据 + 写入 smoke_test.py 与 spec"
+cat > "$BS/gen_pdf_testdata.py" <<'PYEOF'
+# -*- coding: utf-8 -*-
+import os
+import sys
+from reportlab.pdfgen import canvas
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+
+pdfmetrics.registerFont(UnicodeCIDFont('STSong-Light'))
+
+TITLE = u'一种参数检测装置及其方法'
+PAGE1 = [
+    TITLE,   # 页眉（两页同 y 带 → 提取去重仅保留 1 次）
+    u'摘要',
+    u'本发明公开了一种参数检测装置及其方法。',
+    u'[0001] 本发明涉及检测技术领域，尤其涉及一种参数检测装置。',
+    u'[0002] 背景技术：现有装置检测精度不足，亟待改进。',
+    u'[0003] 发明内容：本发明提供一种装置，能够提高检测精度。',
+    u'权利要求书',
+    u'权利要求 1. 一种参数检测装置，其特征在于，包括：采集模块与处理模块。',
+    u'权利要求 2. 根据权利要求 1 所述的装置，其特征在于，所述采集模块用于采集信号。',
+]
+PAGE2 = [
+    TITLE,   # 页眉（重复 → 应被去重）
+    u'说明书',
+    u'[0001] 本发明涉及检测技术领域，尤其涉及一种参数检测装置。',
+    u'[0002] 背景技术：现有装置检测精度不足，亟待改进。',
+]
+# 干净参照（等价 docx 侧）：页眉仅 1 次，无页码
+REF_TEXT = u'\n'.join(PAGE1 + PAGE2[1:])
+
+pdf_path, txt_path = sys.argv[1], sys.argv[2]
+c = canvas.Canvas(pdf_path, pagesize=A4)
+
+
+def draw_page(lines, footer):
+    # showPage() 会重置字体状态，必须在每页重新 setFont
+    c.setFont('STSong-Light', 12)
+    y = 790
+    for line in lines:
+        c.drawString(60, y, line)
+        y -= 18
+    c.drawString(60, 30, footer)   # 页脚页码
+    c.showPage()
+
+
+draw_page(PAGE1, '1')
+draw_page(PAGE2, '2')
+c.save()
+with open(txt_path, 'wb') as f:
+    f.write(REF_TEXT.encode('utf-8'))
+print('PDF_TESTDATA_OK', os.path.exists(pdf_path))
+PYEOF
+"$LINUX_PY" "$BS/gen_pdf_testdata.py" "$BS/testdata/c.pdf" "$BS/testdata/c.txt" 2>&1 | grep -E 'PDF_TESTDATA_OK|Traceback' || die "生成 PDF 测试数据失败"
+rm -f "$BS/gen_pdf_testdata.py"
+
 cat > "$BS/smoke_test.py" <<'PYEOF'
 # -*- coding: utf-8 -*-
 import os
@@ -91,6 +148,15 @@ if os.path.exists(doc):
     t = BaseParser.extract_text(doc, ".doc")
     cjk = sum(1 for c in t if "\u4e00" <= c <= "\u9fff")
     print("doc chars:", len(t), "cjk:", cjk)
+
+pdf = r"C:\build_src\testdata\c.pdf"
+txt = r"C:\build_src\testdata\c.txt"
+if os.path.exists(pdf) and os.path.exists(txt):
+    rep = run_consistency_check(pdf, txt)
+    print("pdf total_diffs:", rep.total_diffs, "warnings:", rep.warnings)
+    pt = BaseParser.extract_text(pdf, ".pdf")
+    cjk = sum(1 for c in pt if "\u4e00" <= c <= "\u9fff")
+    print("pdf chars:", len(pt), "cjk:", cjk)
 print("SMOKE_OK")
 PYEOF
 
@@ -110,7 +176,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['pdfplumber', 'pdfminer', 'fitz', 'PIL', 'PyQt5.QtDBus'],
+    excludes=['fitz', 'PyQt5.QtDBus'],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=None,
@@ -143,7 +209,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['pdfplumber', 'pdfminer', 'fitz', 'PIL', 'PyQt5.QtDBus'],
+    excludes=['fitz', 'PyQt5.QtDBus'],
     noarchive=False,
 )
 pyz = PYZ(a.pure, a.zipped_data, cipher=None)
@@ -169,6 +235,8 @@ echo "$SMOKE_OUT" | grep -vE 'dbind|AT-SPI|wineusb|^$' | tail -15
 echo "$SMOKE_OUT" | grep -q 'SMOKE_OK' || die "SmokeCheck 未输出 SMOKE_OK"
 echo "$SMOKE_OUT" | grep -q 'QI_PRESENT' || die "且 连词缺失（QI_MISSING）"
 echo "$SMOKE_OUT" | grep -qE 'total_diffs: 1' || die "total_diffs 不为 1"
+echo "$SMOKE_OUT" | grep -qE 'pdf total_diffs: 0' || die "PDF 比对 total_diffs 不为 0"
+echo "$SMOKE_OUT" | grep -qE 'pdf chars: .*cjk: [1-9][0-9]*' || die "PDF 提取无中文（cjk==0）"
 
 log "5/6 构建 ConsistencyCheck.exe（正式 32 位产物）"
 ( cd "$BS" && timeout 900 "$WINE" $PYI --noconfirm --clean --distpath C:\\build_src\\dist --workpath C:\\build_src\\build ConsistencyCheck.spec 2>&1 | tee /tmp/opencode/main_build.log ) | grep -E 'completed successfully|Error' || true
