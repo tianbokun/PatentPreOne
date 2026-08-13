@@ -341,10 +341,14 @@ class TestWpsDispatch:
     def test_extract_text_routes_wps_to_doc(self):
         from unittest import mock
         from src.parser.base_parser import BaseParser
-        with mock.patch.object(BaseParser, "_extract_doc",
-                              return_value="WPS文本") as m:
-            assert BaseParser.extract_text("x.wps", ".wps") == "WPS文本"
-            m.assert_called_once_with("x.wps")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "a.wps")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("plain text, not zip/ole/pdf")
+            with mock.patch.object(BaseParser, "_extract_doc",
+                                  return_value="WPS文本") as m:
+                assert BaseParser.extract_text(p, ".wps") == "WPS文本"
+                m.assert_called_once_with(p)
 
     def test_mojibake_guard(self):
         from src.parser.base_parser import _is_utf8_as_cp_mojibake

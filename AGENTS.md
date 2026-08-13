@@ -72,6 +72,7 @@ find /home/user/公共的/dutianbo/PatentPreOne -type d -name __pycache__ -exec 
 
 ## Key Files
 - `src/parser/base_parser.py` - File parsing (PDF, .doc, .docx, .txt). .doc uses olefile UTF-16LE block extraction.
+- `src/parser/han_chars.py` - **生成文件**：jieba dict.txt 词频前 4000 常用汉字静态集（运行期零依赖）。重生成：`~/miniconda3/envs/swift/bin/python scripts/gen_han_chars.py`（脚本在 `scripts/`）。
 - `src/parser/patent_parser.py` - Patent document structure parsing
 - `src/llm/client.py` - LLM API client with URL sanitization & diagnostic
 - `app/application/api_config_service.py` - API config & connection diagnostic
@@ -153,8 +154,21 @@ cd /home/user/公共的/dutianbo/PatentPreOne && PYTHONPATH=. ~/miniconda3/envs/
   - 为什么 3.7：python37.dll 不导入 `api-ms-win-core-path-l1-1-0.dll`，Win7 免垫片。python39/310 都导入 path dll，Win7 无法加载（真机报“无法定位程序输入点”/“不能运行”）。
   - 代码必须在 3.7 可跑：不得新增 3.8+ 语法（`list[str]` 注解需配 `from __future__ import annotations`，`match`、`: =`、f-string `=` 禁用）。exe 只打包 `consistency_app.py` + `qt/` + `src/`。
 - **UCRT**：打包 `C:\Python37\ucrt\*.dll`（24 个正版 Win7 UCRT）。**严禁**用 wine 自带的 `system32/ucrtbase.dll`（Win10 版，导入 GetSystemTimePreciseAsFileTime）或 mingw 垫片（`~/.wine8xp/drive_c/mingw/`，无效 PE）。
-- **验证闸门**（脚本内置，任一失败即终止）：PE 架构 0x14c；`scripts/verify_exe.py` 逐个 md5 比对 24 个 UCRT；SmokeCheck.exe 跑 smoke_test（SMOKE_OK + QI_PRESENT + total_diffs==1）；GUI 在 wine 下 offscreen 存活。
-- **wine 调用铁律**：wine 命令的 stdout 只能走**管道**（`| tee` / `$(...)` / `| cat > file`），直接重定向到文件会触发 python `init_sys_streams: WinError 6` 假死（仅 wine 环境问题，真机无影响）。
+- **验证闸门**（脚本内置，任一失败即终止）：PE 架构 0x14c；`scripts/verify_exe.py` 逐个 md5 比对 24 个 UCRT；SmokeCheck.exe 跑 smoke_test（SMOKE_OK + QI_PRESENT + total_diffs==1 + **PDF 用例 `pdf total_diffs: 0` 且 `pdf cjk>0`**）；GUI 在 wine 下 offscreen 存活（用 FIFO 管道，勿文件重定向）。
+- **PDF 页眉/页脚清理机制**（`_extract_pdf`）：
+  - **页眉带**：顶部区域内（top<0.3h）**跨页重复且 y 坐标一致**（±2pt）的整行文本视为页眉带（如 `权利要求书`/`说明书`/`说明书附图`/文档标题，CNIPA 实测固定 top=45.0 bottom=61.0）。只对**页眉带内**的重复行去重、保留首个。**严禁**用“顶部 30% 内重复整行保首个”的全局规则——会误删页首重复正文（P03 权利要求与 P10 说明书有 6 行同文本，y=81.5~263.5，不在页眉带内）。
+  - **页脚**：页下端极端带（top>0.8h 或 bottom>0.92h）的独立数字行（页码）整体裁剪，以最靠上的一行 top 为界。
+  - 实测 CNIPA PDF（40 页 A4）修复后 total_diffs：541 → 8 → 5 → **0**（`鹨顮漀…摧溞` 乱码簇已由 `_remove_binary_cjk_clusters` 修复，见下）。中途 5 处的 `0.`/`6.` 碎片实为 A 侧 `_RE_CLAIM_NUM` 误删行首小数（见下），已修；标题 2 处为章节位置差异，由 `strip_invention_title` 修。
+- **normalize 空格规则**：仅 ASCII 字母/数字**之间**的单个空格保留（英文分隔）；**CJK↔ASCII 空格一律丢弃**（PDF 排版空格 `权利要求 1` == docx `权利要求1`，丢弃后对齐）；CJK↔CJK 空格为折行伪影丢弃。
+- **权利要求编号剥离**（`_RE_CLAIM_NUM`）：编号后必须紧跟中文或行尾 `(?=[\u4e00-\u9fff]|$)`，**严禁**去掉该 lookahead——PDF 折行会把小数拆到行首（`0.3。`/`6.5。`），无约束时 `0.`/`6.` 被误当编号剥离导致 `0.3`→`3` 的假 diff。
+- **发明名称章节位置**（`extractor.strip_invention_title`）：发明名称两侧章节归属可能不同（PDF 说明书正文以名称开头、CNIPA 规范；docx/.doc 可能落在权利要求书末尾）。以摘要首行 `^本发明(?:公开了|提供了|提供|涉及)?(一种[^，。；;：:]{2,60})` 提取名称，剥离开放在 description 首行 / claims 末行的同名行。识别失败或章节缺失时原样返回。
+- **B 侧 .doc 内嵌二进制乱码簇**（`_remove_binary_cjk_clusters`）：olefile fcMin..fcMac 区间混入内嵌对象二进制，UTF-16LE 解码后部分字节恰好落在 CJK 区（`鹨顮溞漀嬀` 等生僻字，jieba 词频排名 7000+）。真实中文**没有词间空格**，故"被空格隔开的 token 内生僻字占比≥40% 且合并后长度≥10、存在重复≥2 次二元组"的连续 token 簇即二进制残余，整体删除。参照集 `COMMON_HAN`=前 4000 常用字；真实正文覆盖 99.8%、0 误删（实测 A 侧 PDF 26831 字 0 命中，乱码簇 54 字符精确清除）。**勿删除/替换 han_chars.py**，改阈值需先跑 `scripts/gen_han_chars.py` 与全量回归。
+- **WPS 兼容包（docm 内容类型）**：WPS 保存的文件可能把 `[Content_Types].xml` 的 `/word/document.xml` 声明为 `application/vnd.ms-word.document.macroEnabled.main+xml`（.docm）而非标准 docx 类型，python-docx 直接拒绝（`ValueError: ... is not a Word file`），且此类文件在 Word/Win7 上"无法打开"。`_extract_docx` 捕获后经 `_repair_docx_bytes` 修正内容类型→内存重建→`Document(BytesIO)` 解析（无临时文件）；`BaseParser.repair_docx(src,dst)` 生成可被 Word 打开的规范副本。`extract_text` **先按魔数路由**（`PK\x03\x04`→docx、`\xD0\xCF\x11\xE0`→doc、`%PDF`→pdf）再按扩展名兜底——WPS 文件被改名成 `.doc`/`.docx` 均能正确解析（同名"副本.doc"与".docx"字节完全相同）。`_extract_docx` 输出会剥离 `\ufeff` BOM 伪影。
+- **实测**：A=CNIPA PDF vs B=`新建 Microsoft Word 文档.doc` → **total_diffs 0**（乱码修复后归零）；A vs WPS `形式检查报告….docx` → 2 处均为真实内容差（`图 1/2/3` 图注 + BOM 已剥离），非解析问题。
+- **回归**：`tests/test_wps_docm.py`（macroEnabled 解析/魔数路由/repair_docx/BOM/乱码簇清除 7 例）；乱码簇真实数据样本见该测试 `JUNK`。
+- **PDF 比对**：exe 支持 `.pdf`（`_extract_pdf` 用 pdfplumber）。`C:\Python37` 已装 `pdfplumber 0.9.0`（含 pdfminer.six 20221105 / Pillow 9.5.0 / cryptography 45.0.7，均有 cp37-win32 wheel）。**excludes 只留 `['fitz','PyQt5.QtDBus']`**（build_x86_exe.sh 两处 spec、`一致性检查.spec`、`build_windows.bat` 已同步，勿再把 pdfplumber/pdfminer/PIL 加回）。
+- **PDF 测试数据**：构建脚本第 2 步用 swift 环境 reportlab（`UnicodeCIDFont('STSong-Light')`）生成 `$BS/testdata/{c.pdf,c.txt}`（**2 页**：重复页眉标题+页码页脚+`权利要求 1.` 空格；c.txt 为去页眉/页码后的干净参照，smoke 断言 total_diffs==0 且 cjk>0）。**注意**：`showPage()` 会重置字体状态，每页必须重新 `setFont`（否则第 2 页会落到 `/F3 ZapfDingbats` 输出乱码）。reportlab 是 Linux 端工具依赖，勿装入 wine python37。
+- **wine 调用铁律**：wine 命令的 stdout 只能走**管道**（`| tee` / `$(...)` / `| cat > file`），直接重定向到文件会触发 python `init_sys_streams: WinError 6` 假死（仅 wine 环境问题，真机无影响）。后台存活类测试用 FIFO：`mkfifo f; cat f > log &` 再让 wine `> f 2>&1 &`，`kill -0` 判活。
 - **rsync 铁律**：同步 `qt/`、`src/` 时**禁用 `--delete`**（会误删 build_src 里的 testdata/smoke_test/spec）。先 `rm -rf $BS/src $BS/qt` 再 `rsync -a`。
-- **testdata**：`~/.wine8xp/drive_c/build_src/testdata/{a.docx,b.docx,claims.doc,sample.wps}`（勿删；丢了可从 `~/.wine/drive_c/build_src/testdata/` 恢复）。
-- **回归单测**：`tests/test_isolated_cjk.py` 覆盖 `_remove_isolated_cjk` 的 `且` 保留/二进制乱码剔除。
+- **testdata**：`~/.wine8xp/drive_c/build_src/testdata/{a.docx,b.docx,claims.doc,sample.wps,c.pdf,c.txt}`（勿删；c.pdf/c.txt 由构建脚本自动生成，a/b/claims/sample 丢了可从 `~/.wine/drive_c/build_src/testdata/` 恢复）。
+- **回归单测**：`tests/test_isolated_cjk.py` 覆盖 `_remove_isolated_cjk` 的 `且` 保留/二进制乱码剔除；`tests/test_pdf_clean.py` 覆盖页眉带去重/页码裁剪/空格规则/端到端 total_diffs==0（reportlab 生成 2 页 PDF）。

@@ -2,6 +2,8 @@ import os
 import re
 import struct
 
+from src.parser.han_chars import COMMON_HAN
+
 
 def _is_utf8_as_cp_mojibake(text: str) -> bool:
     """检测 UTF-8 字节被误按 cp1251/cp1252 解码产生的乱码。
@@ -53,6 +55,71 @@ def _remove_isolated_cjk(text: str, window: int = 3) -> str:
     return ''.join(c for c, k in zip(chars, keep) if k)
 
 
+# 内嵌二进制残余常见的"记号"符号（本身被白名单保留，混入生僻字簇即高度可疑）
+_BIN_MARK_SYMS = '÷×±−°№μ℃'
+# 单个 token 中"非生僻"门槛：低于该比例的 token 视为正常正文，作为簇边界
+_CLUSTER_RARE_RATIO = 0.4
+_CLUSTER_MIN_LEN = 10
+_CLUSTER_MIN_BIGRAM = 2
+
+
+def _remove_binary_cjk_clusters(text: str) -> str:
+    """删除 .doc 正文区间内嵌二进制解码残留的生僻字簇。
+
+    olefile 从 fcMin..fcMac 提取的正文可能混入内嵌对象（图片/OLE）的
+    二进制数据，UTF-16LE 解码后部分字节恰好落在 CJK 区（如 鹨顮溞漀嬀），
+    经字符白名单过滤后残留为一簇被空格隔开的生僻字。真实中文没有词间
+    空格，因此"被空格隔开的生僻字 token"本身就是二进制残余信号。
+
+    判定：将文本按空格拆 token，仅由 CJK/记号符号组成的 token 若其
+    生僻字（不在 COMMON_HAN）占比 >=40%，视为可疑；连续的若干可疑
+    token（允许夹在其中的符号 token 如 ÷）聚为簇，簇合并后长度
+    >=10 且存在重复 >=2 次的二元组时整体删除。真实正文 token 生僻
+    占比近 0，不会成簇。
+    """
+    if not text:
+        return text
+    toks = text.split(' ')
+
+    def is_susp(tok: str) -> bool:
+        if not tok:
+            return False
+        for c in tok:
+            if not ('\u4e00' <= c <= '\u9fff') and c not in _BIN_MARK_SYMS:
+                return False
+        cjk = [c for c in tok if '\u4e00' <= c <= '\u9fff']
+        if not cjk:
+            return False
+        rare = sum(1 for c in cjk if c not in COMMON_HAN)
+        return rare / len(cjk) >= _CLUSTER_RARE_RATIO
+
+    def is_sym(tok: str) -> bool:
+        return bool(tok) and all(c in _BIN_MARK_SYMS for c in tok)
+
+    keep = [True] * len(toks)
+    i = 0
+    while i < len(toks):
+        if is_susp(toks[i]):
+            j = i
+            while j + 1 < len(toks) and (
+                    is_susp(toks[j + 1]) or is_sym(toks[j + 1])):
+                j += 1
+            merged = ''.join(toks[i:j + 1])
+            ml = len(merged)
+            bg = {}
+            for k in range(ml - 1):
+                bg[merged[k:k + 2]] = bg.get(merged[k:k + 2], 0) + 1
+            if (ml >= _CLUSTER_MIN_LEN and bg
+                    and max(bg.values()) >= _CLUSTER_MIN_BIGRAM):
+                for k in range(i, j + 1):
+                    keep[k] = False
+            i = j + 1
+        else:
+            i += 1
+    out = ' '.join(t for t, k in zip(toks, keep) if k)
+    return re.sub(r'[ \t]+', ' ', out)
+
+
 def _sanitize_doc_text(text: str) -> str:
     """清洗 catdoc 等外部工具的输出。
 
@@ -77,6 +144,17 @@ def _sanitize_doc_text(text: str) -> str:
 class BaseParser:
     @staticmethod
     def extract_text(filepath: str, ext: str) -> str:
+        # 以文件魔数为准，扩展名仅作后备（WPS 等工具会把 .docm/兼容包
+        # 改名成 .doc/.docx，只信扩展名会解析失败或得到乱码）
+        with open(filepath, "rb") as f:
+            head = f.read(8)
+        if head.startswith(b"PK\x03\x04"):
+            return BaseParser._extract_docx(filepath)
+        if head.startswith(b"\xd0\xcf\x11\xe0"):
+            return BaseParser._extract_doc(filepath)
+        if head.startswith(b"%PDF"):
+            return BaseParser._extract_pdf(filepath)
+
         if ext == ".pdf":
             return BaseParser._extract_pdf(filepath)
         elif ext == ".docx":
@@ -258,6 +336,7 @@ class BaseParser:
                         text = re.sub(r'[ \t]+', ' ', text)
                         text = _remove_isolated_cjk(text)
                         text = re.sub(r'[ \t]+', ' ', text)
+                        text = _remove_binary_cjk_clusters(text)
                         text = re.sub(r' *\n *', '\n', text)
                         text = re.sub(r'\n{3,}', '\n\n', text).strip()
                         if text:
