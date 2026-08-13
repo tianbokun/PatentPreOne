@@ -5,7 +5,7 @@ import re
 from difflib import SequenceMatcher
 
 from src.consistency.models import ConsistencyReport, DiffBlock, SectionDiff
-from src.consistency.extractor import extract_sections
+from src.consistency.extractor import extract_sections, strip_invention_title
 from src.consistency.normalize import normalize
 from src.parser.base_parser import BaseParser
 
@@ -69,8 +69,8 @@ def run_consistency_check(path_a: str, path_b: str,
     text_a = BaseParser.extract_text(path_a, ext_a)
     text_b = BaseParser.extract_text(path_b, ext_b)
 
-    sec_a = extract_sections(text_a)
-    sec_b = extract_sections(text_b)
+    sec_a = strip_invention_title(extract_sections(text_a))
+    sec_b = strip_invention_title(extract_sections(text_b))
 
     report = ConsistencyReport(
         a_name=os.path.basename(path_a),

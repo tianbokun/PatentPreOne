@@ -6,7 +6,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from src.consistency.extractor import extract_sections
+from src.consistency.extractor import extract_sections, strip_invention_title
 from src.consistency.normalize import normalize
 from src.consistency.engine import run_consistency_check, _diff_section
 
@@ -159,6 +159,23 @@ class TestNormalize:
         n, _ = normalize("1. 一种装置。\n2、如权利要求1所述的装置。", True, True)
         assert not n.startswith("1.")
 
+    def test_line_start_decimal_not_stripped(self):
+        # PDF 折行会生成行首小数（"0.3。"、"6.5。"），不得被当权利要求编号剥离
+        n, _ = normalize("权重设为\n0.3。\n采用小批量", True, True)
+        assert "0.3" in n
+        assert "0." not in n.replace("0.3", "").replace("0.", "")
+        n, _ = normalize("中位数为\n6.5。\n将每个节点", True, True)
+        assert "6.5" in n
+        n, _ = normalize("损耗为\n5.5。\n继续", True, True)
+        assert "5.5" in n
+
+    def test_claim_num_still_stripped(self):
+        # 编号后跟中文/行尾仍剥离；编号后跟数字（小数）保留
+        n, _ = normalize("1. 一种装置。\n10.所述装置\n5.5。继续", True, True)
+        assert "1." not in n.split("一种")[0]
+        assert "10" not in n
+        assert "5.5" in n
+
     def test_index_map_points_back(self):
         text = "[0001] 正文\n第二行"
         n, idx = normalize(text, True, True)
@@ -169,8 +186,63 @@ class TestNormalize:
             else:
                 assert orig == c
 
+    def test_space_dropped_between_cjk_and_ascii(self):
+        # PDF 排版空格（CJK 与数字/英文之间）应丢弃：真实 PDF 有该空格，docx 无，
+        # 丢弃后两侧对齐（"权利要求 1" == "权利要求1"）
+        n, _ = normalize("权利要求 1 所述", True, True)
+        assert "权利要求1所述" in n
+        n, _ = normalize("PCT/CN2020/000001 公开日 2021 年", True, False)
+        assert "PCT/CN2020/000001公开日2021年" in n
+
+    def test_space_kept_between_ascii_and_ascii(self):
+        # ASCII 字母/数字之间的单个空格是英文单词分隔符，保留
+        n, _ = normalize("Claim 1 of US 2020/001", True, False)
+        assert "Claim 1 of US 2020/001" in n
+
+    def test_space_dropped_between_cjk_and_cjk(self):
+        # 纯 CJK 之间的空格是换行折行的排版残留，应去除
+        n, _ = normalize("检测 装置", True, False)
+        assert "检测 装置" not in n
+        assert "检测装置" in n
+
     def test_empty(self):
         assert normalize("") == ("", [])
+
+
+class TestStripInventionTitle:
+
+    TITLE = "一种基于自然语言处理的用户交易意图智能解析方法及系统"
+
+    def _secs(self, desc_first="技术领域", claims_last="自动化交易。"):
+        return {
+            "abstract": f"本发明提供{self.TITLE}，涉及金融交易数据处理技术领域。",
+            "claims": f"权利要求 1. 一种方法。\n{claims_last}",
+            "description": f"{desc_first}\n0001.本发明涉及金融交易数据处理技术领域。",
+        }
+
+    def test_strip_desc_first(self):
+        # A 侧：说明书以发明名称开头（CNIPA 规范）→ 剥离开头
+        out = strip_invention_title(self._secs(desc_first=self.TITLE))
+        assert not out["description"].startswith(self.TITLE)
+        assert out["description"].startswith("0001.本发明涉及")
+        assert out["claims"] == self._secs()["claims"]
+
+    def test_strip_claims_last(self):
+        # B 侧：发明名称落在权利要求书末尾 → 剥离末尾
+        out = strip_invention_title(self._secs(claims_last=self.TITLE))
+        assert not out["claims"].rstrip("\n").endswith(self.TITLE)
+        assert out["description"] == self._secs()["description"]
+
+    def test_no_title_leaves_unchanged(self):
+        secs = self._secs()
+        out = strip_invention_title(secs)
+        assert out == secs
+
+    def test_abstract_missing_safe(self):
+        secs = {"claims": f"1. 一种方法。\n{self.TITLE}",
+                "description": "技术领域\n正文"}
+        out = strip_invention_title(secs)
+        assert out == secs
 
 
 class TestDiffSection:

@@ -140,3 +140,47 @@ def extract_sections(text: str) -> dict[str, str]:
                 # 用结构兜底结果覆盖
                 secs[key] = value
     return secs
+
+
+# 摘要首行中发明名称的常见前缀（"本发明公开了一种…，涉及…"）
+_RE_TITLE_HEAD = re.compile(
+    r"^本发明(?:公开了|提供了|提供|涉及)?"
+    r"(一种[^，。；;：:]{2,60})")
+
+
+def strip_invention_title(secs: dict[str, str]) -> dict[str, str]:
+    """剥离章节边界上重复的发明名称行。
+
+    发明名称在两侧文档中的章节位置可能不同：PDF 侧说明书正文以发明名称
+    开头（CNIPA 规范），docx/.doc 侧可能把它放在权利要求书末尾。同一名称
+    于是被报为 description 与 claims 各一处差异。这里以摘要首行为准提取
+    发明名称，再剥离开放在章节边界上的同名行。
+
+    识别失败或章节缺失时原样返回（安全降级，不误删）。
+    """
+    abstract = secs.get("abstract", "").lstrip("\n")
+    first = abstract.split("\n", 1)[0].strip()
+    m = _RE_TITLE_HEAD.match(first)
+    if not m:
+        return secs
+    title = m.group(1).strip()
+    if not title:
+        return secs
+
+    def _strip_desc(desc: str) -> str:
+        if desc.lstrip("\n").split("\n", 1)[0].strip() == title:
+            return "\n".join(desc.split("\n")[1:]).strip("\n")
+        return desc
+
+    def _strip_claims(claims: str) -> str:
+        lines = [ln for ln in claims.rstrip("\n").split("\n")]
+        if lines and lines[-1].strip() == title:
+            return "\n".join(lines[:-1]).strip("\n")
+        return claims
+
+    out = dict(secs)
+    if "description" in out:
+        out["description"] = _strip_desc(out["description"])
+    if "claims" in out:
+        out["claims"] = _strip_claims(out["claims"])
+    return out

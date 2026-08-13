@@ -12,7 +12,9 @@ _PUNCT_MAP = {
 # 段落起始编号：[0001] / 裸 0001. / 权利要求编号 1. 1、 1．
 _RE_PARA_NUM = re.compile(r"^\[\d{4}\]\s*", re.M)
 _RE_BARE_PARA_NUM = re.compile(r"^\d{4}\s*[.、．]\s*", re.M)
-_RE_CLAIM_NUM = re.compile(r"^(\d{1,3})\s*[.、．]\s*", re.M)
+# 权利要求编号后必须紧跟中文或行尾，避免误删行首小数（如 PDF 折行产生的
+# "0.3。" → "0."，若剥离会破坏 0.3 的数字）。
+_RE_CLAIM_NUM = re.compile(r"^(\d{1,3})\s*[.、．]\s*(?=[\u4e00-\u9fff]|$)", re.M)
 
 
 def normalize(text: str, normalize_punct: bool = True,
