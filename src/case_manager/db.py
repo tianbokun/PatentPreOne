@@ -42,7 +42,8 @@ class CaseRepo:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     is_pinned INTEGER NOT NULL DEFAULT 0,
-                    pinned_at TEXT NOT NULL DEFAULT ''
+                    pinned_at TEXT NOT NULL DEFAULT '',
+                    is_closed INTEGER NOT NULL DEFAULT 0
                 )
             """)
             conn.execute("""
@@ -79,6 +80,8 @@ class CaseRepo:
             conn.execute("ALTER TABLE cases ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
         if "pinned_at" not in cols:
             conn.execute("ALTER TABLE cases ADD COLUMN pinned_at TEXT NOT NULL DEFAULT ''")
+        if "is_closed" not in cols:
+            conn.execute("ALTER TABLE cases ADD COLUMN is_closed INTEGER NOT NULL DEFAULT 0")
 
         cursor2 = conn.execute("PRAGMA table_info(case_files)")
         cf_cols = {row[1] for row in cursor2.fetchall()}
@@ -123,15 +126,24 @@ class CaseRepo:
             c.files = self._load_files(conn, case_id)
             return c
 
-    def list_cases(self, sort_by: str = "updated_at", sort_dir: str = "DESC") -> list[Case]:
+    def list_cases(self, sort_by: str = "updated_at", sort_dir: str = "DESC",
+                   is_closed: Optional[bool] = None) -> list[Case]:
         allowed_sort = {"created_at", "updated_at", "case_name"}
         if sort_by not in allowed_sort:
             sort_by = "updated_at"
         dir_sql = "DESC" if sort_dir.upper() == "DESC" else "ASC"
+        where = ""
+        params: list = []
+        if is_closed is not None:
+            where = "WHERE is_closed = ?"
+            params = [1 if is_closed else 0]
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                f"SELECT id, case_name, status, created_at, updated_at, is_pinned, pinned_at FROM cases ORDER BY is_pinned DESC, {sort_by} {dir_sql}"
+                f"SELECT id, case_name, status, created_at, updated_at, "
+                f"is_pinned, pinned_at, is_closed FROM cases "
+                f"{where} ORDER BY is_pinned DESC, {sort_by} {dir_sql}",
+                params,
             ).fetchall()
             cases = []
             for row in rows:
@@ -164,6 +176,15 @@ class CaseRepo:
             conn.execute(
                 "UPDATE cases SET is_pinned = ?, pinned_at = ?, updated_at = ? WHERE id = ?",
                 (1 if pinned else 0, pinned_at, now, case_id),
+            )
+            return conn.total_changes > 0
+
+    def set_closed(self, case_id: str, closed: bool) -> bool:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE cases SET is_closed = ?, updated_at = ? WHERE id = ?",
+                (1 if closed else 0, now, case_id),
             )
             return conn.total_changes > 0
 
@@ -266,33 +287,90 @@ class CaseRepo:
             return False
 
     def copy_case_files(self, case_id: str, dest_dir: str) -> tuple[int, int]:
+        import zipfile
+        from collections import OrderedDict
+
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                "SELECT file_name, file_path FROM case_files WHERE case_id = ? ORDER BY file_type, added_at ASC",
+                "SELECT file_type, file_name, file_path "
+                "FROM case_files WHERE case_id = ? ORDER BY file_type, added_at ASC",
                 (case_id,),
             ).fetchall()
         os.makedirs(dest_dir, exist_ok=True)
+
+        # 按 file_type 分组，保持插入顺序
+        groups = OrderedDict()  # type -> list[(name, path)]
+        for row in rows:
+            ft = row["file_type"]
+            groups.setdefault(ft, []).append(
+                (row["file_name"] or os.path.basename(row["file_path"]),
+                 row["file_path"])
+            )
+
         copied = 0
         skipped = 0
-        for row in rows:
-            src = row["file_path"]
-            if not src or not os.path.isfile(src):
-                skipped += 1
+
+        # 普通类型：直接复制文件
+        for ft, files in groups.items():
+            if ft in MULTI_FILE_TYPES:
                 continue
-            name = row["file_name"] or os.path.basename(src)
-            dest = os.path.join(dest_dir, name)
-            if os.path.exists(dest):
-                base, ext = os.path.splitext(name)
+            for name, src in files:
+                if not src or not os.path.isfile(src):
+                    skipped += 1
+                    continue
+                dest = os.path.join(dest_dir, name)
+                if os.path.exists(dest):
+                    base, ext = os.path.splitext(name)
+                    counter = 1
+                    while os.path.exists(dest):
+                        dest = os.path.join(dest_dir, f"{base}({counter}){ext}")
+                        counter += 1
+                try:
+                    shutil.copy2(src, dest)
+                    copied += 1
+                except Exception:
+                    skipped += 1
+
+        # 多文件类型：每个类型打一个 ZIP
+        for ft, files in groups.items():
+            if ft not in MULTI_FILE_TYPES:
+                continue
+            display = FILE_TYPES.get(ft, ft)
+            zip_name = display + ".zip"
+            zip_path = os.path.join(dest_dir, zip_name)
+            # 避免覆盖已有 ZIP
+            if os.path.exists(zip_path):
+                base, ext = os.path.splitext(zip_name)
                 counter = 1
-                while os.path.exists(dest):
-                    dest = os.path.join(dest_dir, f"{base}({counter}){ext}")
+                while os.path.exists(zip_path):
+                    zip_path = os.path.join(dest_dir, f"{base}({counter}){ext}")
                     counter += 1
+            type_copied = 0
+            type_skipped = 0
+            # 跟踪 ZIP 内已用文件名，处理重名
+            used_names = set()
             try:
-                shutil.copy2(src, dest)
-                copied += 1
+                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for name, src in files:
+                        if not src or not os.path.isfile(src):
+                            type_skipped += 1
+                            continue
+                        arc_name = name
+                        if arc_name in used_names:
+                            b, e = os.path.splitext(arc_name)
+                            c = 1
+                            while arc_name in used_names:
+                                arc_name = f"{b}({c}){e}"
+                                c += 1
+                        used_names.add(arc_name)
+                        zf.write(src, arc_name)
+                        type_copied += 1
             except Exception:
-                skipped += 1
+                type_skipped += len(files) - type_copied
+            copied += type_copied
+            skipped += type_skipped
+
         return copied, skipped
 
     # ---- Template CRUD ----

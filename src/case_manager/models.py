@@ -67,6 +67,7 @@ class Case:
     updated_at: str = ""
     is_pinned: bool = False
     pinned_at: str = ""
+    is_closed: bool = False
     files: dict[str, list[CaseFile]] = field(default_factory=dict)
 
     @staticmethod

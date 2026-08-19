@@ -7,7 +7,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QLabel,
     QPushButton, QLineEdit, QGroupBox, QMessageBox, QTextBrowser,
-    QCheckBox, QSpinBox,
+    QCheckBox, QSpinBox, QTextEdit, QSplitter,
 )
 
 from qt.file_dialogs import get_open_file_name
@@ -35,6 +35,7 @@ class ConsistencyTab(QWidget):
         cl.setContentsMargins(12, 12, 12, 12)
 
         self._build_file_section(cl)
+        self._build_text_section(cl)
         self._build_options(cl)
         self._build_result(cl)
         cl.addStretch()
@@ -58,6 +59,27 @@ class ConsistencyTab(QWidget):
             row.addWidget(edit, 1)
             row.addWidget(btn)
             layout.addLayout(row)
+        cl.addWidget(g)
+
+    def _build_text_section(self, cl):
+        g = QGroupBox("B 侧文本粘贴（可选，填入后优先于文件）")
+        layout = QVBoxLayout(g)
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(6)
+        self._b_text_edits = {}
+        for key, label in _LABELS.items():
+            w = QWidget()
+            wl = QVBoxLayout(w)
+            wl.setContentsMargins(4, 4, 4, 4)
+            wl.addWidget(QLabel(label))
+            edit = QTextEdit()
+            edit.setPlaceholderText(f"粘贴{label}...")
+            edit.setMinimumHeight(180)
+            wl.addWidget(edit)
+            self._b_text_edits[key] = edit
+            splitter.addWidget(w)
+        splitter.setSizes([300, 300, 300])
+        layout.addWidget(splitter)
         cl.addWidget(g)
 
     def _build_options(self, cl):
@@ -105,18 +127,29 @@ class ConsistencyTab(QWidget):
     def _start(self):
         path_a = self._path_a.text().strip()
         path_b = self._path_b.text().strip()
-        if not path_a or not path_b:
-            QMessageBox.warning(self, "提示", "请先选择 A、B 两侧文件")
+        b_texts = {}
+        for key, edit in self._b_text_edits.items():
+            txt = edit.toPlainText().strip()
+            if txt:
+                b_texts[key] = txt
+        if not path_a:
+            QMessageBox.warning(self, "提示", "请先选择 A 侧文件")
             return
-        for p in (path_a, path_b):
-            if not os.path.isfile(p):
-                QMessageBox.warning(self, "提示", f"文件不存在：{p}")
-                return
+        if not os.path.isfile(path_a):
+            QMessageBox.warning(self, "提示", f"A 侧文件不存在：{path_a}")
+            return
+        if not b_texts and not path_b:
+            QMessageBox.warning(self, "提示", "请选择 B 侧文件或粘贴 B 侧文本")
+            return
+        if not b_texts and not os.path.isfile(path_b):
+            QMessageBox.warning(self, "提示", f"B 侧文件不存在：{path_b}")
+            return
         self._run_btn.setEnabled(False)
         self._status.setText("⏳ 比对中...")
         self._result.clear()
         self._worker = SyncWorker(
-            run_consistency_check, path_a, path_b,
+            run_consistency_check, path_a, path_b or None,
+            b_texts or None,
             self._cb_punct.isChecked(), self._cb_paranum.isChecked())
         self._worker.result_ready.connect(self._on_result)
         self._worker.error_occurred.connect(self._on_error)

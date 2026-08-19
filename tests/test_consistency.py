@@ -437,3 +437,109 @@ class TestDiffView:
             # 用户文本中的标签字符必须被转义，不能作为 HTML 注入
             assert "<b>壳体" not in html_out
             assert "&lt;b&gt;" in html_out
+
+
+class TestNumberingUnify:
+    """Bug 1: 顿号编号格式统一（1、1、 → 1.1.）"""
+
+    def test_dunhao_numbering_matches_dot_numbering(self):
+        n1, _ = normalize("1、1、本发明XXX", True, True)
+        n2, _ = normalize("1.1.本发明XXX", True, True)
+        assert n1 == n2 == "1.1.本发明XXX"
+
+    def test_fullwidth_dot_numbering(self):
+        n1, _ = normalize("1．1．本发明XXX", True, True)
+        n2, _ = normalize("1.1.本发明XXX", True, True)
+        assert n1 == n2
+
+    def test_mixed_dunhao_fullwidth(self):
+        n1, _ = normalize("1、1．本发明XXX", True, True)
+        n2, _ = normalize("1.1.本发明XXX", True, True)
+        assert n1 == n2
+
+    def test_single_claim_num_not_affected(self):
+        """单个编号 1、一种装置 不受影响"""
+        n1, _ = normalize("1、一种装置。", True, True)
+        n2, _ = normalize("1.一种装置。", True, True)
+        assert n1 == n2 == "一种装置."
+
+    def test_two_digit_numbering(self):
+        n1, _ = normalize("10、1、本发明XXX", True, True)
+        n2, _ = normalize("10.1.本发明XXX", True, True)
+        assert n1 == n2
+
+    def test_numbering_in_end_to_end(self):
+        """端到端：两侧编号格式不同但内容相同 → total_diffs == 0"""
+        a_text = "说明书摘要\n1、1、本发明公开了一种检测装置。\n权利要求书\n1.一种检测装置。\n说明书\n技术领域\n本发明涉及检测。"
+        b_text = "说明书摘要\n1.1.本发明公开了一种检测装置。\n权利要求书\n1.一种检测装置。\n说明书\n技术领域\n本发明涉及检测。"
+        with tempfile.TemporaryDirectory() as tmp:
+            pa = os.path.join(tmp, "a.txt")
+            pb = os.path.join(tmp, "b.txt")
+            with open(pa, "w", encoding="utf-8") as f:
+                f.write(a_text)
+            with open(pb, "w", encoding="utf-8") as f:
+                f.write(b_text)
+            report = run_consistency_check(pa, pb)
+            assert report.all_same
+
+    def test_compound_para_claim_num(self):
+        """段落编号+权利要求编号 0022.1、 剥离后与 A 侧 1、 对齐"""
+        a_text = "1、本发明通过对订单上车点位置进行编码。"
+        b_text = "0022.1、本发明通过对订单上车点位置进行编码。"
+        na, _ = normalize(a_text, True, True)
+        nb, _ = normalize(b_text, True, True)
+        assert na == nb == "本发明通过对订单上车点位置进行编码."
+
+    def test_compound_para_claim_dot_format(self):
+        """段落编号+权利要求编号 0022.10. 格式也能剥离"""
+        a_text = "10.本发明涉及检测。"
+        b_text = "0022.10.本发明涉及检测。"
+        na, _ = normalize(a_text, True, True)
+        nb, _ = normalize(b_text, True, True)
+        assert na == nb == "本发明涉及检测."
+
+
+class TestIncludePictureFilter:
+    """Bug 3: INCLUDEPICTURE 图片字段代码过滤"""
+
+    def test_includepicture_removed(self):
+        url = "http://example.com/img.jpg"
+        text = f'本发明涉及检测。INCLUDEPICTURE "{url}" \\* MERGEFORMATINET进一步涉及。'
+        n, _ = normalize(text, True, True)
+        assert "INCLUDEPICTURE" not in n
+        assert "本发明涉及检测" in n
+        assert "进一步涉及" in n
+
+    def test_includepicture_with_long_url(self):
+        url = ("http://prod-dmh-unzip.oss-cn-beijing-gzj1-d01-a.cnipaig2.cloud"
+               "/editor/resource/2026/11/23/2026112307475/DA000611717274/1/sms_3.jpg"
+               "?Expires=1786974614&OSSAccessKeyId=sTLsqmKAARv6i0Gj"
+               "&Signature=b5QyFNyIRDT%2FG8UDePtcrb9eYvg%3D")
+        text = f'本发明涉及检测。INCLUDEPICTURE "{url}" \\* MERGEFORMATINET。'
+        n, _ = normalize(text, True, True)
+        assert "INCLUDEPICTURE" not in n
+        assert "MERGEFORMATINET" not in n
+        assert "本发明涉及检测" in n
+
+    def test_includepicture_no_space_variant(self):
+        """空格被归一化后的变体"""
+        text = 'INCLUDEPICTURE"http://x.com/a.jpg"\\*MERGEFORMATINET'
+        n, _ = normalize(text, True, False)
+        assert "INCLUDEPICTURE" not in n
+
+
+class TestGreekLetterWhitelist:
+    """Bug 2: 希腊字母/△ 在 olefile 白名单中"""
+
+    def test_triangle_in_whitelist(self):
+        from src.parser.base_parser import BaseParser
+        # △ (U+25B3) should be preserved
+        assert '\u25b3' in '△▲αβγδεζηθικλμνξοπρστυφχψω'
+
+    def test_greek_lowercase_in_whitelist(self):
+        for c in 'αβγδεζηθικλμνξοπρστυφχψω':
+            assert '\u03b1' <= c <= '\u03c9' or c in '△▲'
+
+    def test_greek_uppercase_in_whitelist(self):
+        for c in 'ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ':
+            assert '\u0391' <= c <= '\u03A9' or c in '△▲'

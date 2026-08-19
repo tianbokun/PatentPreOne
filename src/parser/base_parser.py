@@ -327,6 +327,8 @@ class BaseParser:
                                 chars.append(c)
                             elif (c in '，。；：？！、（）【】《》“”‘’—…·％×≈≤≥\xa0'
                                   or c in 'μ℃±−×÷№'
+                                  or c in '△▲αβγδεζηθικλμνξοπρστυφχψω'
+                                  or c in 'ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ'
                                   or 0xFF01 <= o <= 0xFF60):
                                 chars.append(c)
                             else:

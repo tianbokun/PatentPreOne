@@ -60,21 +60,31 @@ def _diff_section(name, a_text, b_text, normalize_punct, strip_para_nums):
     return sd
 
 
-def run_consistency_check(path_a: str, path_b: str,
+def run_consistency_check(path_a: str, path_b: str = None,
+                          b_section_texts: dict[str, str] | None = None,
                           normalize_punct: bool = True,
                           strip_para_nums: bool = True) -> ConsistencyReport:
-    """比对两个专利文档的 摘要/权利要求书/说明书 三章节。"""
-    ext_a = os.path.splitext(path_a)[1].lower()
-    ext_b = os.path.splitext(path_b)[1].lower()
-    text_a = BaseParser.extract_text(path_a, ext_a)
-    text_b = BaseParser.extract_text(path_b, ext_b)
+    """比对两个专利文档的 摘要/权利要求书/说明书 三章节。
 
+    b_section_texts: 可选，直接传入 B 侧各章节文本（跳过文件解析）。
+        格式 {"abstract": "...", "claims": "...", "description": "..."}
+    """
+    ext_a = os.path.splitext(path_a)[1].lower()
+    text_a = BaseParser.extract_text(path_a, ext_a)
     sec_a = strip_invention_title(extract_sections(text_a))
-    sec_b = strip_invention_title(extract_sections(text_b))
+
+    if b_section_texts:
+        sec_b = {k: v for k, v in b_section_texts.items() if v}
+        b_name = "(粘贴文本)"
+    else:
+        ext_b = os.path.splitext(path_b)[1].lower()
+        text_b = BaseParser.extract_text(path_b, ext_b)
+        sec_b = strip_invention_title(extract_sections(text_b))
+        b_name = os.path.basename(path_b)
 
     report = ConsistencyReport(
         a_name=os.path.basename(path_a),
-        b_name=os.path.basename(path_b),
+        b_name=b_name,
     )
     for name in _SECTION_ORDER:
         a_txt = sec_a.get(name, "")

@@ -7,7 +7,7 @@
     <img src="https://img.shields.io/badge/Gradio-6.x-red" alt="Gradio">
     <img src="https://img.shields.io/badge/LLM-OpenAI%20Compatible-green" alt="LLM">
     <img src="https://img.shields.io/badge/RAG-BGE--M3-orange" alt="RAG">
-    <img src="https://img.shields.io/badge/License-MIT-yellow" alt="License">
+    <img src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-blue" alt="License">
   </p>
 </div>
 
@@ -390,7 +390,9 @@ python3 app.py
 
 ## 📄 License
 
-MIT License — 详见 [LICENSE](LICENSE) 文件。
+CC BY-NC-SA 4.0 — 详见 [LICENSE](LICENSE) 文件。
+
+作者：城砖 | B站：城砖 | 微信公众号：城砖
 
 ---
 

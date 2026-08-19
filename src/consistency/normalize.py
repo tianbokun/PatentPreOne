@@ -15,6 +15,8 @@ _RE_BARE_PARA_NUM = re.compile(r"^\d{4}\s*[.、．]\s*", re.M)
 # 权利要求编号后必须紧跟中文或行尾，避免误删行首小数（如 PDF 折行产生的
 # "0.3。" → "0."，若剥离会破坏 0.3 的数字）。
 _RE_CLAIM_NUM = re.compile(r"^(\d{1,3})\s*[.、．]\s*(?=[\u4e00-\u9fff]|$)", re.M)
+# 段落编号+权利要求编号复合：0022.1、 0022.10.（单次剥离两者）
+_RE_COMPOUND_NUM = re.compile(r"^\d{4}\s*[.、．]\s*\d{1,3}\s*[.、．]\s*", re.M)
 
 
 def normalize(text: str, normalize_punct: bool = True,
@@ -29,9 +31,13 @@ def normalize(text: str, normalize_punct: bool = True,
     if not text:
         return "", []
 
+    # 编号格式统一：1、1、 → 1.1.（两侧文档编号格式不同时归一化对齐）
+    text = re.sub(r'(\d+)[、．](\d+)[、．]', r'\1.\2.', text)
+
     skip: set[int] = set()
     if strip_para_nums:
-        for pat in (_RE_PARA_NUM, _RE_BARE_PARA_NUM, _RE_CLAIM_NUM):
+        for pat in (_RE_PARA_NUM, _RE_BARE_PARA_NUM, _RE_CLAIM_NUM,
+                    _RE_COMPOUND_NUM):
             for m in pat.finditer(text):
                 skip.update(range(m.start(), m.end()))
 
@@ -66,4 +72,9 @@ def normalize(text: str, normalize_punct: bool = True,
         norm_chars.append(c)
         index_map.append(idx)
 
-    return "".join(norm_chars), index_map
+    norm_text = "".join(norm_chars)
+    # 过滤 Word 图片字段代码（INCLUDEPICTURE "url" \* MERGEFORMATINET）
+    norm_text = re.sub(
+        r'INCLUDEPICTURE\s*"[^"]*"\s*' + re.escape('\\*') + r'\s*MERGEFORMATINET',
+        '', norm_text)
+    return norm_text, index_map

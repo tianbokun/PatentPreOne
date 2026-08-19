@@ -136,6 +136,7 @@ class CaseManagerTab(QWidget):
         self.repo = CaseRepo()
         self.current_case_id = None
         self._updating_form = False
+        self._show_closed = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -149,10 +150,14 @@ class CaseManagerTab(QWidget):
 
     def _build_toolbar(self, parent_layout):
         bar = QHBoxLayout()
+        self.history_btn = QPushButton("📂 已结案")
+        bar.addWidget(self.history_btn)
         bar.addStretch()
         self.new_btn = QPushButton("新建案件")
         self.pin_btn = QPushButton("置顶")
         self.pin_btn.setEnabled(False)
+        self.complete_btn = QPushButton("✅ 结案")
+        self.complete_btn.setEnabled(False)
         self.refresh_btn = QPushButton("刷新")
         refresh_icon = self.style().standardIcon(QStyle.SP_BrowserReload)
         self.refresh_btn.setIcon(refresh_icon)
@@ -162,6 +167,7 @@ class CaseManagerTab(QWidget):
         self.delete_btn.setEnabled(False)
         bar.addWidget(self.new_btn)
         bar.addWidget(self.pin_btn)
+        bar.addWidget(self.complete_btn)
         bar.addWidget(self.delete_btn)
         bar.addWidget(self.refresh_btn)
         parent_layout.addLayout(bar)
@@ -248,7 +254,7 @@ class CaseManagerTab(QWidget):
         parent_layout.addWidget(self._file_rows_container)
 
         parent_layout.addWidget(QLabel(""))
-        self.export_btn = QPushButton("📦 复制导出案件文件")
+        self.export_btn = QPushButton("📦 导出案件文件")
         self.export_btn.clicked.connect(self._export_case)
         self.export_btn.setEnabled(False)
         self.export_status = QLabel("")
@@ -313,6 +319,8 @@ class CaseManagerTab(QWidget):
         self.refresh_btn.clicked.connect(self._refresh)
         self.delete_btn.clicked.connect(self._delete_case)
         self.save_btn.clicked.connect(self._save_case)
+        self.complete_btn.clicked.connect(self._on_complete_btn)
+        self.history_btn.clicked.connect(self._toggle_history)
         self.case_table.selectionModel().selectionChanged.connect(
             self._on_selection_changed
         )
@@ -320,7 +328,10 @@ class CaseManagerTab(QWidget):
     # ── Data operations ──────────────────────────────────
 
     def _refresh(self):
-        cases = self.repo.list_cases(sort_by="updated_at", sort_dir="DESC")
+        cases = self.repo.list_cases(
+            sort_by="updated_at", sort_dir="DESC",
+            is_closed=self._show_closed,
+        )
         self.case_model.refresh(cases)
         if not cases:
             self._clear_form()
@@ -375,6 +386,33 @@ class CaseManagerTab(QWidget):
         self.repo.set_pinned(self.current_case_id, new_pinned)
         self._refresh()
 
+    def _on_complete_btn(self):
+        if self._show_closed:
+            self._restore_case()
+        else:
+            self._close_case()
+
+    def _close_case(self):
+        if not self.current_case_id:
+            return
+        self.repo.set_closed(self.current_case_id, True)
+        self.current_case_id = None
+        self._refresh()
+
+    def _restore_case(self):
+        if not self.current_case_id:
+            return
+        self.repo.set_closed(self.current_case_id, False)
+        self.current_case_id = None
+        self._refresh()
+
+    def _toggle_history(self):
+        self._show_closed = not self._show_closed
+        self.history_btn.setText("📂 进行中" if self._show_closed else "📂 已结案")
+        self.current_case_id = None
+        self._refresh()
+        self._clear_form()
+
     def _on_selection_changed(self, selected, _deselected):
         if self._updating_form:
             return
@@ -414,6 +452,11 @@ class CaseManagerTab(QWidget):
         self.pin_btn.setEnabled(True)
         self.pin_btn.setText("取消置顶" if case.is_pinned else "置顶")
         self.export_btn.setEnabled(True)
+        self.complete_btn.setEnabled(True)
+        if self._show_closed:
+            self.complete_btn.setText("↩ 恢复")
+        else:
+            self.complete_btn.setText("✅ 结案")
         for ft, row in self.file_rows.items():
             if isinstance(row, MultiFileRow):
                 row.set_files(case.get_files(ft))
@@ -433,6 +476,7 @@ class CaseManagerTab(QWidget):
         self.delete_btn.setEnabled(False)
         self.pin_btn.setEnabled(False)
         self.pin_btn.setText("置顶")
+        self.complete_btn.setEnabled(False)
         self.export_btn.setEnabled(False)
         self.export_status.setText("")
         for ft, row in self.file_rows.items():
@@ -485,7 +529,7 @@ class CaseManagerTab(QWidget):
             self.export_status.setText(f"❌ 导出失败: {e}")
             return
         n = copied + skipped
-        parts = [f"已复制 {copied}/{n} 个文件"]
+        parts = [f"已导出 {copied}/{n} 个文件"]
         if skipped:
             parts.append(f"({skipped} 个跳过)")
         parts.append(f"到 {dest}")
